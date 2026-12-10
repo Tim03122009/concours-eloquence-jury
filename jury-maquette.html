@@ -342,7 +342,7 @@
     <div class="maquette-toolbar">
         <div>
             <h1>Maquette interface jury</h1>
-            <p class="hint" id="toolbar-hint">Même mise en page que le jury — les notes ne sont pas enregistrées.</p>
+            <p class="hint" id="toolbar-hint">Tour actif (admin) — même mise en page que le jury ; les notes ne sont pas enregistrées.</p>
         </div>
         <div class="maquette-toolbar-actions">
             <button type="button" class="btn-save" id="btn-save">Enregistrer la mise en page</button>
@@ -364,8 +364,7 @@
         import { db } from './firebase-init.js';
         import { doc, getDoc, setDoc, onSnapshot, collection, getDocs, query, where, writeBatch, deleteField } from 'https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js';
 
-        const params = new URLSearchParams(location.search);
-        const roundId = params.get('round') || 'round1';
+        let roundId = null; // Suivi du tour actif admin (config/rounds.activeRoundId)
         const FAKE_CANDIDATES = [
             { id: 'demo-1', name: 'Candidat exemple 1' },
             { id: 'demo-2', name: 'Candidat exemple 2' },
@@ -1743,18 +1742,46 @@
             if (ui && applyNoteTypesToMaquetteUi(ui, current.noteTypes)) renderAll();
         }
 
+        function resolveActiveRoundId(data) {
+            const rounds = Array.isArray(data?.rounds) ? data.rounds : [];
+            if (data?.activeRoundId && rounds.some(r => r.id === data.activeRoundId)) {
+                return data.activeRoundId;
+            }
+            if (rounds.length) {
+                return [...rounds].sort((a, b) => (a.order || 0) - (b.order || 0))[0].id;
+            }
+            return 'round1';
+        }
+
         function listen() {
             onSnapshot(doc(db, 'config', 'rounds'), (snap) => {
                 const data = snap.exists() ? snap.data() : { rounds: [] };
-                const current = (data.rounds || []).find(r => r.id === roundId) || { id: roundId, name: 'Tour', type: 'Notation individuelle' };
+                const rounds = data.rounds || [];
+                const nextRoundId = resolveActiveRoundId(data);
+                const roundChanged = nextRoundId !== roundId;
+                if (roundChanged) {
+                    roundId = nextRoundId;
+                    ui = null;
+                    activeTabId = null;
+                    pendingRemoteRound = null;
+                    const hint = $('#toolbar-hint');
+                    if (hint) {
+                        const name = (rounds.find(r => r.id === roundId) || {}).name || roundId;
+                        hint.textContent = 'Tour actif : « ' + name + ' » — même mise en page que le jury ; les notes ne sont pas enregistrées.';
+                    }
+                }
+                const current = rounds.find(r => r.id === roundId) || { id: roundId, name: 'Tour', type: 'Notation individuelle' };
                 const prevType = round?.type;
-                const typeChanged = prevType != null && prevType !== current.type;
-                if (!ui || typeChanged || ui.forType !== current.type) {
+                const typeChanged = !roundChanged && prevType != null && prevType !== current.type;
+                if (!ui || roundChanged || typeChanged || ui.forType !== current.type) {
+                    const notifyActiveSwitch = roundChanged && !!round;
                     if (typeChanged) {
                         try { localStorage.removeItem('juryUi_' + roundId); } catch (e) {}
                     }
                     applyRoundConfig(current, false);
-                    if (typeChanged) {
+                    if (notifyActiveSwitch) {
+                        toast('Tour actif : « ' + (current.name || roundId) + ' »');
+                    } else if (typeChanged) {
                         toast('Type de tour changé : interface « ' + (current.type || '') + ' »');
                     }
                 } else if (writingSync) {
@@ -1767,6 +1794,7 @@
                 }
             }, (err) => {
                 toast('Chargement impossible : ' + err.message);
+                if (!roundId) roundId = 'round1';
                 round = { id: roundId, name: 'Aperçu', type: 'Notation individuelle' };
                 applyRoundConfig(round, true);
             });

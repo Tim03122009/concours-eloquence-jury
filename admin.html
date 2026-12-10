@@ -6875,8 +6875,8 @@
         };
 
         window.openJuryMaquette = function() {
-            const displayRound = notesDisplayRound || activeRoundId || 'round1';
-            window.open('jury-maquette.html?round=' + encodeURIComponent(displayRound), '_blank', 'noopener');
+            const activeId = activeRoundId || notesDisplayRound || 'round1';
+            window.open('jury-maquette.html?round=' + encodeURIComponent(activeId), '_blank', 'noopener');
         };
 
         window.deleteNoteTypeFromDisplayedRound = async function(index) {
