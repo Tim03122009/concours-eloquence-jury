@@ -3,6 +3,7 @@
 // Ces imports permettent de connecter ton site aux services Firebase
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-app.js";
 import { getFirestore, connectFirestoreEmulator } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js";
+import { getStorage } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-storage.js";
 
 
 // 1. CONFIGURATION FIREBASE (TES CLES)
@@ -20,6 +21,7 @@ const app = initializeApp(firebaseConfig);
 
 // 3. Obtention de la base de données (que le code principal va utiliser)
 export const db = getFirestore(app);
+export const storage = getStorage(app);
 
 // -------------------------------------------------------------------------
 // 🔧 MODE DÉVELOPPEMENT - ÉMULATEUR FIREBASE

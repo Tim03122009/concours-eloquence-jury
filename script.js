@@ -4464,17 +4464,237 @@ function allJuriesHaveCompleteDuelVotes(votesByJury, duels, juriesOnRound) {
     return juriesOnRound.every(j => juryHasCompleteDuelVotes(votesByJury[j.id] || {}, duels));
 }
 
-function styleDuelChoiceButton(selected, otherSelected, tiedYellow) {
+function styleDuelChoiceButton(selected, otherSelected, tiedYellow, pending, minWidthCss) {
+    const sizeLock = 'box-sizing: border-box;' + (minWidthCss ? (' min-width: ' + minWidthCss + ';') : '');
     if (tiedYellow) {
-        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid #e6b800; cursor: pointer; font-weight: 600; background: #ffeb3b; color: #222;';
+        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid #e6b800; cursor: pointer; font-weight: 600; background: #ffeb3b; color: #222; font-size: 1em;' + sizeLock;
+    }
+    if (pending) {
+        // 1er clic : ✓ à la place du nom — même taille de case
+        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--success-color); color: white; font-size: 1em;' + sizeLock;
     }
     if (selected) {
-        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--success-color); color: white;';
+        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--success-color); color: white; font-size: 1em;' + sizeLock;
     }
     if (otherSelected) {
-        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--danger-color); color: white;';
+        return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--danger-color); color: white; font-size: 1em;' + sizeLock;
     }
-    return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--input-bg); color: var(--text-color);';
+    return 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--border-color); cursor: pointer; font-weight: 600; background: var(--input-bg); color: var(--text-color); font-size: 1em;' + sizeLock;
+}
+
+/** Largeur min commune des 2 boutons d'un duel (évite le redimensionnement au ✓). */
+function duelVotePairMinWidth(name1, name2) {
+    const n = Math.max(String(name1 || '').length, String(name2 || '').length, 4);
+    return (n + 2) + 'ch';
+}
+
+/** Pending picks for double-tap confirmation of own vote: { [duelId]: candidateId } */
+let juryDuelsPendingPick = {};
+let juryVoteOutsideCancelBound = false;
+
+/** Tous les jurys du tour ont-ils voté pour CE duel ? */
+function allJuriesVotedOnDuel(votesByJury, duel, juriesOnRound) {
+    if (!duel || !duel.duelId || !duel.candidate1Id || !duel.candidate2Id) return false;
+    if (!juriesOnRound || juriesOnRound.length === 0) return false;
+    return juriesOnRound.every(j => {
+        const pick = votesByJury && votesByJury[j.id] ? votesByJury[j.id][duel.duelId] : null;
+        return pick === duel.candidate1Id || pick === duel.candidate2Id;
+    });
+}
+
+function countJuriesVotedOnDuel(votesByJury, duel, juriesOnRound) {
+    if (!duel || !duel.duelId) return 0;
+    return (juriesOnRound || []).filter(j => {
+        const pick = votesByJury && votesByJury[j.id] ? votesByJury[j.id][duel.duelId] : null;
+        return pick === duel.candidate1Id || pick === duel.candidate2Id;
+    }).length;
+}
+
+function clearAllJuryVotePendingAndRefresh() {
+    const had = Object.keys(juryDuelsPendingPick).length > 0;
+    juryDuelsPendingPick = {};
+    if (had && typeof renderJuryDuelsPanel === 'function') renderJuryDuelsPanel();
+}
+
+function ensureJuryVoteOutsideClickCancel() {
+    if (juryVoteOutsideCancelBound) return;
+    juryVoteOutsideCancelBound = true;
+    document.addEventListener('click', () => {
+        if (Object.keys(juryDuelsPendingPick).length === 0) return;
+        clearAllJuryVotePendingAndRefresh();
+    });
+}
+
+function getDuelWinnerVideoUrl(duel) {
+    if (!duel || !duel.winnerId) return '';
+    if (duel.winnerId === duel.candidate1Id) return duel.candidate1VideoUrl || '';
+    if (duel.winnerId === duel.candidate2Id) return duel.candidate2VideoUrl || '';
+    return '';
+}
+
+function allCompleteDuelsHaveWinners(duels) {
+    const complete = (duels || []).filter(d => d.candidate1Id && d.candidate2Id);
+    return complete.length > 0 && complete.every(d => !!d.winnerId);
+}
+
+/** Envoie la référence vidéo (localvideo: / duelvideo: / https) — résolution côté classement (PC projecteur). */
+async function triggerDuelWinnerAnimation(duel, roundId) {
+    const videoRef = getDuelWinnerVideoUrl(duel);
+    if (!duel || !videoRef) return false;
+    try {
+        await setDoc(doc(db, 'config', 'duelAnimation'), {
+            token: Date.now(),
+            active: true,
+            videoUrl: videoRef,
+            candidateId: duel.winnerId || null,
+            duelId: duel.duelId || null,
+            roundId: roundId || null,
+            queue: [],
+            updatedAt: new Date()
+        });
+        return true;
+    } catch (e) {
+        console.error(e);
+        return false;
+    }
+}
+
+async function triggerDuelWinnerAnimationQueue(duelsWithWinner, roundId) {
+    const items = [];
+    for (const d of (duelsWithWinner || [])) {
+        const videoRef = getDuelWinnerVideoUrl(d);
+        if (!videoRef) continue;
+        items.push({
+            videoUrl: videoRef,
+            candidateId: d.winnerId || null,
+            duelId: d.duelId || null,
+            roundId: roundId || null
+        });
+    }
+    if (items.length === 0) return false;
+    try {
+        await setDoc(doc(db, 'config', 'duelAnimation'), {
+            token: Date.now(),
+            active: true,
+            videoUrl: items[0].videoUrl,
+            candidateId: items[0].candidateId,
+            duelId: items[0].duelId,
+            roundId: roundId || null,
+            queue: items.slice(1),
+            updatedAt: new Date()
+        });
+        return true;
+    } catch (e) {
+        console.error(e);
+        return false;
+    }
+}
+
+async function maybeAutoPlayDuelAnimation(duel, roundId, autoPlayEnabled) {
+    if (!autoPlayEnabled || !duel) return;
+    if (!getDuelWinnerVideoUrl(duel)) return;
+    await triggerDuelWinnerAnimation(duel, roundId);
+}
+
+/** Double-tap pour confirmer son propre vote (1er clic = ✓ vert + autre en rouge, 2e = envoi ; clic ailleurs = annule). */
+function bindJuryVoteDoubleTap(btn, duelId, candidateId, candidateName, hintEl, onConfirm) {
+    ensureJuryVoteOutsideClickCancel();
+    btn.title = 'Touchez deux fois pour confirmer votre choix';
+    btn.setAttribute('data-duel-vote-btn', '1');
+    btn.setAttribute('data-duel-id', duelId);
+    btn.setAttribute('data-candidate-id', candidateId);
+    btn.setAttribute('data-candidate-name', candidateName || '');
+    btn.onclick = (e) => {
+        e.stopPropagation();
+        const prev = juryDuelsPendingPick[duelId];
+        // 2e clic sur le même choix → confirmation définitive
+        if (prev === candidateId) {
+            delete juryDuelsPendingPick[duelId];
+            if (hintEl) hintEl.textContent = 'Envoi…';
+            onConfirm();
+            return;
+        }
+        // 1er clic : ✓ sur ce bouton (taille inchangée), l'autre passe au rouge (perdant)
+        juryDuelsPendingPick[duelId] = candidateId;
+        const wrap = btn.parentElement;
+        const minW = (wrap && wrap.getAttribute('data-min-width')) || '';
+        if (wrap) {
+            wrap.querySelectorAll('button[data-duel-vote-btn]').forEach(b => {
+                const name = b.getAttribute('data-candidate-name') || '';
+                if (b === btn) {
+                    b.textContent = '✓';
+                    b.style.cssText = styleDuelChoiceButton(false, false, false, true, minW);
+                } else {
+                    b.textContent = name;
+                    b.style.cssText = styleDuelChoiceButton(false, true, false, false, minW);
+                }
+            });
+        }
+        if (hintEl) {
+            hintEl.innerHTML = '<span style="color:var(--success-color);font-weight:700;">✓ Validé — cliquez encore pour confirmer votre choix</span>';
+        }
+    };
+}
+
+/** Empêche les finalisations / animations en double si plusieurs listeners arrivent en même temps. */
+let majorityFinalizeInFlight = false;
+
+/**
+ * Applique automatiquement le gagnant d'un duel dès que TOUS les jurys ont voté CE duel.
+ * Les duels se finalisent donc un par un. Le président n'intervient qu'en cas d'égalité.
+ */
+async function maybeFinalizeMajorityResults(roundId) {
+    if (!roundId || majorityFinalizeInFlight) return;
+    majorityFinalizeInFlight = true;
+    try {
+        if (!JURIES || JURIES.length === 0) await loadJuriesConfig();
+        const ref = doc(db, 'duel_results', roundId);
+        const snap = await getDoc(ref);
+        if (!snap.exists() || snap.data().majorityVoteEnabled !== true) return;
+        const data = snap.data();
+        const duels = Array.isArray(data.duels) ? data.duels.map(d => ({ ...d })) : [];
+        const votesByJury = data.votes || {};
+        const tieBreakers = data.tieBreakers || {};
+        const juriesOnRound = getJuriesOnDuelRound(roundId);
+
+        const newlyWon = [];
+        let changed = false;
+        for (const duel of duels) {
+            if (!duel.candidate1Id || !duel.candidate2Id || duel.winnerId) continue;
+            if (!allJuriesVotedOnDuel(votesByJury, duel, juriesOnRound)) continue;
+            const majority = computeDuelMajority(duel, votesByJury, juriesOnRound);
+            let winnerId = null;
+            if (majority.tied) {
+                const tb = tieBreakers[duel.duelId];
+                if (tb === duel.candidate1Id || tb === duel.candidate2Id) winnerId = tb;
+            } else {
+                winnerId = majority.winnerId;
+            }
+            if (winnerId) {
+                duel.winnerId = winnerId;
+                newlyWon.push(duel);
+                changed = true;
+            }
+        }
+        if (!changed) return;
+
+        const majorityValidated = allCompleteDuelsHaveWinners(duels);
+        await setDoc(ref, {
+            roundId,
+            duels,
+            majorityVoteEnabled: true,
+            majorityValidated,
+            updatedAt: new Date()
+        }, { merge: true });
+
+        if (data.autoPlayWinnerAnimation === true && newlyWon.length > 0) {
+            await triggerDuelWinnerAnimationQueue(newlyWon, roundId);
+        }
+    } catch (e) {
+        console.error(e);
+    } finally {
+        majorityFinalizeInFlight = false;
+    }
 }
 
 /** Onglet Duels : gagnants (président seul, ou vote majoritaire si option admin activée). */
@@ -4492,41 +4712,53 @@ async function renderJuryDuelsPanel() {
         const data = snap.exists() ? (snap.data() || {}) : {};
         const duels = Array.isArray(data.duels) ? [...data.duels] : [];
         const majorityEnabled = data.majorityVoteEnabled === true;
+        const autoPlayEnabled = data.autoPlayWinnerAnimation === true;
         if (majorityEnabled) {
             try { await loadJuriesConfig(); } catch (e) { console.error(e); }
         } else if (!JURIES || JURIES.length === 0) {
             try { await loadJuriesConfig(); } catch (e) { console.error(e); }
         }
-        const majorityValidated = data.majorityValidated === true;
         const votesByJury = (data.votes && typeof data.votes === 'object') ? data.votes : {};
         const tieBreakers = (data.tieBreakers && typeof data.tieBreakers === 'object') ? data.tieBreakers : {};
         const juriesOnRound = getJuriesOnDuelRound(roundId);
         const myVotes = votesByJury[currentJuryName] || {};
-        const everyoneVoted = majorityEnabled && allJuriesHaveCompleteDuelVotes(votesByJury, duels, juriesOnRound);
-        const presidentReview = majorityEnabled && isCurrentUserPresident && everyoneVoted && !majorityValidated;
+        const allValidated = allCompleteDuelsHaveWinners(duels);
+        const needsPresidentTieBreak = majorityEnabled && isCurrentUserPresident && !allValidated
+            && duels.some(d => {
+                if (!d.candidate1Id || !d.candidate2Id || d.winnerId) return false;
+                if (!allJuriesVotedOnDuel(votesByJury, d, juriesOnRound)) return false;
+                const majority = computeDuelMajority(d, votesByJury, juriesOnRound);
+                return majority.tied && !tieBreakers[d.duelId];
+            });
+        const validatedCount = duels.filter(d => d.candidate1Id && d.candidate2Id && d.winnerId).length;
+        const duelTotal = duels.filter(d => d.candidate1Id && d.candidate2Id).length;
+        const anyDuelReady = majorityEnabled && duels.some(d =>
+            d.candidate1Id && d.candidate2Id && !d.winnerId && allJuriesVotedOnDuel(votesByJury, d, juriesOnRound)
+        );
+
+        // Finaliser chaque duel dès que tous les jurys ont voté CE duel
+        if (majorityEnabled && !allValidated && anyDuelReady) {
+            maybeFinalizeMajorityResults(roundId);
+        }
 
         messageEl.style.display = duels.length === 0 ? 'block' : 'none';
         messageEl.textContent = duels.length === 0 ? 'Aucun duel pour ce tour.' : '';
         listEl.style.display = duels.length > 0 ? 'block' : 'none';
         listEl.innerHTML = '';
 
-        if (duels.length > 0 && majorityEnabled && !majorityValidated) {
+        if (duels.length > 0 && majorityEnabled && !allValidated) {
             const info = document.createElement('p');
             info.style.cssText = 'text-align:center;color:var(--text-secondary);margin:0 0 14px;';
-            const doneCount = juriesOnRound.filter(j => juryHasCompleteDuelVotes(votesByJury[j.id] || {}, duels)).length;
-            if (presidentReview) {
-                info.textContent = 'Tous les jurys ont voté. Vérifiez la majorité puis validez. En cas d’égalité (jaune), départagez avant de valider.';
-            } else if (everyoneVoted && !isCurrentUserPresident) {
-                info.textContent = 'Tous les jurys ont voté. En attente de la validation du président.';
+            if (needsPresidentTieBreak) {
+                info.textContent = 'Égalité(s) à départager : un seul clic du président suffit. Duels tranchés : ' + validatedCount + '/' + duelTotal + '.';
             } else if (isCurrentUserPresident) {
-                info.textContent = 'Votez comme les autres jurys. La majorité s’affichera quand tout le monde aura choisi (' + doneCount + '/' + juriesOnRound.length + ').';
+                info.textContent = '2 clics pour confirmer votre vote (✓ puis encore un clic). Un duel est tranché dès que tous les jurys l’ont voté. Vous n’intervenez qu’en cas d’égalité. (' + validatedCount + '/' + duelTotal + ')';
             } else {
-                info.textContent = 'Choisissez un gagnant pour chaque duel (' + doneCount + '/' + juriesOnRound.length + ' jurys ont terminé).';
+                info.textContent = '2 clics pour confirmer votre choix (✓ puis encore un clic). Un duel est tranché dès que tous les jurys ont voté ce duel. (' + validatedCount + '/' + duelTotal + ')';
             }
             listEl.appendChild(info);
         }
 
-        let unresolvedTies = 0;
         duels.forEach((duel, i) => {
             const c1 = CANDIDATES.find(c => c.id === duel.candidate1Id);
             const c2 = CANDIDATES.find(c => c.id === duel.candidate2Id);
@@ -4538,6 +4770,7 @@ async function renderJuryDuelsPanel() {
             titleSpan.style.cssText = 'font-weight: 600; color: var(--text-color);';
             titleSpan.textContent = 'Duel ' + (i + 1);
             card.appendChild(titleSpan);
+            const pendingId = juryDuelsPendingPick[duel.duelId] || null;
 
             if (!majorityEnabled) {
                 const is1Winner = duel.winnerId === duel.candidate1Id;
@@ -4562,13 +4795,13 @@ async function renderJuryDuelsPanel() {
                     const btn1 = document.createElement('button');
                     btn1.type = 'button';
                     btn1.textContent = name1;
-                    btn1.style.cssText = styleDuelChoiceButton(is1Winner, !!duel.winnerId && !is1Winner, false);
+                    btn1.style.cssText = styleDuelChoiceButton(is1Winner, !!duel.winnerId && !is1Winner, false, false);
+                    btn1.onclick = () => jurySetDuelWinner(roundId, duels, i, duel.candidate1Id, autoPlayEnabled);
                     const btn2 = document.createElement('button');
                     btn2.type = 'button';
                     btn2.textContent = name2;
-                    btn2.style.cssText = styleDuelChoiceButton(is2Winner, !!duel.winnerId && !is2Winner, false);
-                    btn1.onclick = () => jurySetDuelWinner(roundId, duels, i, duel.candidate1Id);
-                    btn2.onclick = () => jurySetDuelWinner(roundId, duels, i, duel.candidate2Id);
+                    btn2.style.cssText = styleDuelChoiceButton(is2Winner, !!duel.winnerId && !is2Winner, false, false);
+                    btn2.onclick = () => jurySetDuelWinner(roundId, duels, i, duel.candidate2Id, autoPlayEnabled);
                     wrap.appendChild(btn1); wrap.appendChild(btn2);
                     card.appendChild(wrap);
                 }
@@ -4576,33 +4809,30 @@ async function renderJuryDuelsPanel() {
                 return;
             }
 
-            // Mode vote majoritaire — résultat officiel après validation président
-            if (majorityValidated) {
+            // Mode majorité — duel déjà validé
+            if (duel.winnerId) {
                 const is1Winner = duel.winnerId === duel.candidate1Id;
                 const is2Winner = duel.winnerId === duel.candidate2Id;
-                const color1 = duel.winnerId ? (is1Winner ? 'var(--success-color)' : 'var(--danger-color)') : 'var(--text-color)';
-                const color2 = duel.winnerId ? (is2Winner ? 'var(--success-color)' : 'var(--danger-color)') : 'var(--text-color)';
+                const color1 = is1Winner ? 'var(--success-color)' : 'var(--danger-color)';
+                const color2 = is2Winner ? 'var(--success-color)' : 'var(--danger-color)';
                 const vsSpan = document.createElement('span');
                 vsSpan.innerHTML = '<span style="color: ' + color1 + '; font-weight: 600;">' + escapeDuelName(name1) + '</span> <strong>vs</strong> <span style="color: ' + color2 + '; font-weight: 600;">' + escapeDuelName(name2) + '</span>';
                 const winnerSpan = document.createElement('span');
-                if (duel.winnerId) {
-                    const winnerName = duel.winnerId === duel.candidate1Id ? name1 : name2;
-                    winnerSpan.innerHTML = 'Gagnant : <span style="color: var(--success-color); font-weight: 600;">' + escapeDuelName(winnerName) + '</span>';
-                } else {
-                    winnerSpan.textContent = 'Gagnant : —';
-                }
+                const winnerName = is1Winner ? name1 : name2;
+                winnerSpan.innerHTML = 'Gagnant : <span style="color: var(--success-color); font-weight: 600;">' + escapeDuelName(winnerName) + '</span>';
                 card.appendChild(vsSpan);
                 card.appendChild(winnerSpan);
                 listEl.appendChild(card);
                 return;
             }
 
-            if (presidentReview) {
+            // Ce duel : tous les jurys ont voté → majorité / égalité (président départage en 1 clic)
+            const duelFullyVoted = allJuriesVotedOnDuel(votesByJury, duel, juriesOnRound);
+            if (duelFullyVoted) {
                 const majority = computeDuelMajority(duel, votesByJury, juriesOnRound);
                 const tieBreak = tieBreakers[duel.duelId] || null;
                 const effectiveWinner = majority.tied ? tieBreak : majority.winnerId;
                 const isTied = majority.tied && !tieBreak;
-                if (isTied) unresolvedTies += 1;
                 const is1 = effectiveWinner === duel.candidate1Id;
                 const is2 = effectiveWinner === duel.candidate2Id;
                 const color1 = isTied ? '#c9a000' : (effectiveWinner ? (is1 ? 'var(--success-color)' : 'var(--danger-color)') : 'var(--text-color)');
@@ -4614,7 +4844,7 @@ async function renderJuryDuelsPanel() {
                 const c1n = majority.counts[duel.candidate1Id] || 0;
                 const c2n = majority.counts[duel.candidate2Id] || 0;
                 if (isTied) {
-                    statusSpan.innerHTML = 'Égalité (' + c1n + '-' + c2n + ') — départagez';
+                    statusSpan.innerHTML = 'Égalité (' + c1n + '-' + c2n + ')' + (isCurrentUserPresident ? ' — choisissez le gagnant' : ' — en attente du président');
                 } else if (majority.tied && tieBreak) {
                     const wn = tieBreak === duel.candidate1Id ? name1 : name2;
                     statusSpan.innerHTML = 'Égalité départagée : <span style="color:var(--success-color);font-weight:600;">' + escapeDuelName(wn) + '</span>';
@@ -4624,19 +4854,19 @@ async function renderJuryDuelsPanel() {
                 }
                 card.appendChild(vsSpan);
                 card.appendChild(statusSpan);
-                if (majority.tied) {
+                if (isTied && isCurrentUserPresident) {
                     const wrap = document.createElement('span');
                     wrap.style.display = 'flex'; wrap.style.gap = '10px'; wrap.style.alignItems = 'center';
                     const btn1 = document.createElement('button');
                     btn1.type = 'button';
                     btn1.textContent = name1;
-                    btn1.style.cssText = styleDuelChoiceButton(is1, is2, isTied || (!is1 && !is2));
+                    btn1.style.cssText = styleDuelChoiceButton(false, false, true, false);
+                    btn1.onclick = (ev) => { ev.stopPropagation(); jurySetDuelTieBreaker(roundId, duel.duelId, duel.candidate1Id); };
                     const btn2 = document.createElement('button');
                     btn2.type = 'button';
                     btn2.textContent = name2;
-                    btn2.style.cssText = styleDuelChoiceButton(is2, is1, isTied || (!is1 && !is2));
-                    btn1.onclick = () => jurySetDuelTieBreaker(roundId, duel.duelId, duel.candidate1Id);
-                    btn2.onclick = () => jurySetDuelTieBreaker(roundId, duel.duelId, duel.candidate2Id);
+                    btn2.style.cssText = styleDuelChoiceButton(false, false, true, false);
+                    btn2.onclick = (ev) => { ev.stopPropagation(); jurySetDuelTieBreaker(roundId, duel.duelId, duel.candidate2Id); };
                     wrap.appendChild(btn1); wrap.appendChild(btn2);
                     card.appendChild(wrap);
                 }
@@ -4644,53 +4874,55 @@ async function renderJuryDuelsPanel() {
                 return;
             }
 
-            // Phase de vote (tous les jurys, président inclus) — lecture seule une fois que tout le monde a voté
+            // Phase de vote de CE duel — 2 clics (✓ puis confirmer) ; clic ailleurs annule
             const myPick = myVotes[duel.duelId] || null;
             const is1 = myPick === duel.candidate1Id;
             const is2 = myPick === duel.candidate2Id;
+            const votedCount = countJuriesVotedOnDuel(votesByJury, duel, juriesOnRound);
             const color1 = myPick ? (is1 ? 'var(--success-color)' : 'var(--danger-color)') : 'var(--text-color)';
             const color2 = myPick ? (is2 ? 'var(--success-color)' : 'var(--danger-color)') : 'var(--text-color)';
             const vsSpan = document.createElement('span');
             vsSpan.innerHTML = '<span style="color: ' + color1 + '; font-weight: 600;">' + escapeDuelName(name1) + '</span> <strong>vs</strong> <span style="color: ' + color2 + '; font-weight: 600;">' + escapeDuelName(name2) + '</span>';
             const winnerSpan = document.createElement('span');
             winnerSpan.style.color = 'var(--text-color)';
-            winnerSpan.textContent = myPick ? ('Votre choix : ' + (is1 ? name1 : name2)) : 'Votre choix : —';
+            if (pendingId) {
+                winnerSpan.innerHTML = '<span style="color:var(--success-color);font-weight:700;">✓ Validé — cliquez encore pour confirmer votre choix</span>';
+            } else if (myPick) {
+                winnerSpan.textContent = 'Votre choix : ' + (is1 ? name1 : name2) + ' · votes ' + votedCount + '/' + juriesOnRound.length;
+            } else {
+                winnerSpan.textContent = 'Votre choix : — (2 clics) · votes ' + votedCount + '/' + juriesOnRound.length;
+            }
             card.appendChild(vsSpan);
             card.appendChild(winnerSpan);
-            if (!everyoneVoted) {
-                const wrap = document.createElement('span');
-                wrap.style.display = 'flex'; wrap.style.gap = '10px'; wrap.style.alignItems = 'center';
-                const btn1 = document.createElement('button');
-                btn1.type = 'button';
-                btn1.textContent = name1;
-                btn1.style.cssText = styleDuelChoiceButton(is1, !!myPick && !is1, false);
-                const btn2 = document.createElement('button');
-                btn2.type = 'button';
-                btn2.textContent = name2;
-                btn2.style.cssText = styleDuelChoiceButton(is2, !!myPick && !is2, false);
-                btn1.onclick = () => juryVoteDuelWinner(roundId, duel.duelId, duel.candidate1Id);
-                btn2.onclick = () => juryVoteDuelWinner(roundId, duel.duelId, duel.candidate2Id);
-                wrap.appendChild(btn1); wrap.appendChild(btn2);
-                card.appendChild(wrap);
-            }
+            const wrap = document.createElement('span');
+            wrap.style.display = 'flex'; wrap.style.gap = '10px'; wrap.style.alignItems = 'center';
+            const pending1 = pendingId === duel.candidate1Id;
+            const pending2 = pendingId === duel.candidate2Id;
+            const minW = duelVotePairMinWidth(name1, name2);
+            wrap.setAttribute('data-min-width', minW);
+            // Au 1er clic : choisi = ✓ vert, l'autre = rouge (perdant). Sinon couleurs du vote déjà confirmé.
+            const btn1Selected = !pendingId && is1;
+            const btn2Selected = !pendingId && is2;
+            const btn1Loser = pending2 || (!pendingId && !!myPick && !is1);
+            const btn2Loser = pending1 || (!pendingId && !!myPick && !is2);
+            const btn1 = document.createElement('button');
+            btn1.type = 'button';
+            btn1.textContent = pending1 ? '✓' : name1;
+            btn1.style.cssText = styleDuelChoiceButton(btn1Selected, btn1Loser, false, pending1, minW);
+            btn1.setAttribute('data-is-selected', is1 ? '1' : '0');
+            btn1.setAttribute('data-is-other', (!!myPick && !is1) ? '1' : '0');
+            const btn2 = document.createElement('button');
+            btn2.type = 'button';
+            btn2.textContent = pending2 ? '✓' : name2;
+            btn2.style.cssText = styleDuelChoiceButton(btn2Selected, btn2Loser, false, pending2, minW);
+            btn2.setAttribute('data-is-selected', is2 ? '1' : '0');
+            btn2.setAttribute('data-is-other', (!!myPick && !is2) ? '1' : '0');
+            bindJuryVoteDoubleTap(btn1, duel.duelId, duel.candidate1Id, name1, winnerSpan, () => juryVoteDuelWinner(roundId, duel.duelId, duel.candidate1Id));
+            bindJuryVoteDoubleTap(btn2, duel.duelId, duel.candidate2Id, name2, winnerSpan, () => juryVoteDuelWinner(roundId, duel.duelId, duel.candidate2Id));
+            wrap.appendChild(btn1); wrap.appendChild(btn2);
+            card.appendChild(wrap);
             listEl.appendChild(card);
         });
-
-        if (presidentReview) {
-            const footer = document.createElement('div');
-            footer.style.cssText = 'margin-top: 16px; text-align: center;';
-            const canValidate = unresolvedTies === 0;
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'jury-notation-validate';
-            btn.textContent = canValidate ? 'Valider les résultats des duels' : 'Égalité(s) à départager avant validation';
-            btn.disabled = !canValidate;
-            btn.style.opacity = canValidate ? '1' : '0.5';
-            btn.style.cursor = canValidate ? 'pointer' : 'not-allowed';
-            btn.onclick = () => juryValidateMajorityDuels(roundId);
-            footer.appendChild(btn);
-            listEl.appendChild(footer);
-        }
     } catch (err) {
         console.error(err);
         messageEl.style.display = 'block';
@@ -4699,14 +4931,20 @@ async function renderJuryDuelsPanel() {
     }
 }
 
-/** Enregistrer le gagnant d'un duel (président uniquement, mode classique). */
-async function jurySetDuelWinner(roundId, duelsList, duelIndex, winnerId) {
+/** Enregistrer le gagnant d'un duel (président uniquement, mode classique) — 1 clic. */
+async function jurySetDuelWinner(roundId, duelsList, duelIndex, winnerId, autoPlayEnabled) {
     if (!isCurrentUserPresident || duelIndex < 0 || duelIndex >= duelsList.length) return;
     const d = duelsList[duelIndex];
     if (winnerId !== d.candidate1Id && winnerId !== d.candidate2Id) return;
     d.winnerId = winnerId;
     try {
-        await setDoc(doc(db, "duel_results", roundId), { duels: duelsList, updatedAt: new Date() }, { merge: true });
+        const majorityValidated = allCompleteDuelsHaveWinners(duelsList);
+        await setDoc(doc(db, "duel_results", roundId), {
+            duels: duelsList,
+            majorityValidated,
+            updatedAt: new Date()
+        }, { merge: true });
+        await maybeAutoPlayDuelAnimation(d, roundId, autoPlayEnabled === true);
         renderJuryDuelsPanel();
     } catch (err) {
         console.error(err);
@@ -4714,24 +4952,26 @@ async function jurySetDuelWinner(roundId, duelsList, duelIndex, winnerId) {
     }
 }
 
-/** Vote d'un juré pour un duel (mode majorité). Pas de bouton Valider : le choix est enregistré immédiatement. */
+/** Vote d'un juré pour un duel (mode majorité) — appelé après double-tap de confirmation. */
 async function juryVoteDuelWinner(roundId, duelId, winnerId) {
     if (!currentJuryName || !duelId || !winnerId) return;
     try {
         const ref = doc(db, "duel_results", roundId);
         const snap = await getDoc(ref);
         if (!snap.exists() || snap.data().majorityVoteEnabled !== true) return;
-        if (snap.data().majorityValidated === true) {
+        const duels = snap.data().duels || [];
+        if (allCompleteDuelsHaveWinners(duels)) {
             if (typeof customAlert === 'function') customAlert('Les résultats ont déjà été validés.');
             return;
         }
-        const duels = snap.data().duels || [];
         const duel = duels.find(d => d.duelId === duelId);
-        if (!duel || (winnerId !== duel.candidate1Id && winnerId !== duel.candidate2Id)) return;
+        if (!duel || duel.winnerId) return;
+        if (winnerId !== duel.candidate1Id && winnerId !== duel.candidate2Id) return;
         await updateDoc(ref, {
             [`votes.${currentJuryName}.${duelId}`]: winnerId,
             updatedAt: new Date()
         });
+        await maybeFinalizeMajorityResults(roundId);
         renderJuryDuelsPanel();
     } catch (err) {
         console.error(err);
@@ -4739,20 +4979,31 @@ async function juryVoteDuelWinner(roundId, duelId, winnerId) {
     }
 }
 
-/** Président : départage une égalité avant validation finale. */
+/** Président : départage une égalité (1 clic) — applique aussi le gagnant. */
 async function jurySetDuelTieBreaker(roundId, duelId, winnerId) {
     if (!isCurrentUserPresident || !duelId || !winnerId) return;
     try {
         const ref = doc(db, "duel_results", roundId);
         const snap = await getDoc(ref);
         if (!snap.exists() || snap.data().majorityVoteEnabled !== true) return;
-        if (snap.data().majorityValidated === true) return;
-        const duel = (snap.data().duels || []).find(d => d.duelId === duelId);
-        if (!duel || (winnerId !== duel.candidate1Id && winnerId !== duel.candidate2Id)) return;
-        await updateDoc(ref, {
-            [`tieBreakers.${duelId}`]: winnerId,
+        const data = snap.data();
+        const duels = Array.isArray(data.duels) ? data.duels.map(d => ({ ...d })) : [];
+        const duel = duels.find(d => d.duelId === duelId);
+        if (!duel || duel.winnerId) return;
+        if (winnerId !== duel.candidate1Id && winnerId !== duel.candidate2Id) return;
+        duel.winnerId = winnerId;
+        const majorityValidated = allCompleteDuelsHaveWinners(duels);
+        await setDoc(ref, {
+            roundId,
+            duels,
+            majorityVoteEnabled: true,
+            majorityValidated,
+            tieBreakers: { ...(data.tieBreakers || {}), [duelId]: winnerId },
             updatedAt: new Date()
-        });
+        }, { merge: true });
+        await maybeAutoPlayDuelAnimation(duel, roundId, data.autoPlayWinnerAnimation === true);
+        // Finaliser aussi les autres duels non égalitaires éventuels
+        await maybeFinalizeMajorityResults(roundId);
         renderJuryDuelsPanel();
     } catch (err) {
         console.error(err);
@@ -4760,60 +5011,12 @@ async function jurySetDuelTieBreaker(roundId, duelId, winnerId) {
     }
 }
 
-/** Président : valide les gagnants issus de la majorité (+ départages). */
-async function juryValidateMajorityDuels(roundId) {
-    if (!isCurrentUserPresident) return;
-    try {
-        if (!JURIES || JURIES.length === 0) await loadJuriesConfig();
-        const ref = doc(db, "duel_results", roundId);
-        const snap = await getDoc(ref);
-        if (!snap.exists() || snap.data().majorityVoteEnabled !== true) return;
-        if (snap.data().majorityValidated === true) {
-            if (typeof customAlert === 'function') customAlert('Les résultats sont déjà validés.');
-            return;
-        }
-        const data = snap.data();
-        const duels = Array.isArray(data.duels) ? data.duels.map(d => ({ ...d })) : [];
-        const votesByJury = data.votes || {};
-        const tieBreakers = data.tieBreakers || {};
-        const juriesOnRound = getJuriesOnDuelRound(roundId);
-        if (!allJuriesHaveCompleteDuelVotes(votesByJury, duels, juriesOnRound)) {
-            if (typeof customAlert === 'function') customAlert('Tous les jurys n\'ont pas encore voté.');
-            return;
-        }
-        for (const duel of duels) {
-            if (!duel.candidate1Id || !duel.candidate2Id) continue;
-            const majority = computeDuelMajority(duel, votesByJury, juriesOnRound);
-            if (majority.tied) {
-                const tb = tieBreakers[duel.duelId];
-                if (tb !== duel.candidate1Id && tb !== duel.candidate2Id) {
-                    if (typeof customAlert === 'function') customAlert('Il reste des égalités à départager.');
-                    return;
-                }
-                duel.winnerId = tb;
-            } else {
-                duel.winnerId = majority.winnerId;
-            }
-        }
-        const ok = typeof customConfirm === 'function'
-            ? await customConfirm('Valider les résultats des duels selon la majorité (et vos départages) ?')
-            : confirm('Valider les résultats des duels ?');
-        if (!ok) return;
-        await setDoc(ref, {
-            roundId,
-            duels,
-            votes: votesByJury,
-            tieBreakers,
-            majorityVoteEnabled: true,
-            majorityValidated: true,
-            updatedAt: new Date()
-        }, { merge: true });
-        renderJuryDuelsPanel();
-        if (typeof customAlert === 'function') customAlert('Résultats des duels validés.');
-    } catch (err) {
-        console.error(err);
-        if (typeof customAlert === 'function') customAlert('Erreur lors de la validation des duels.');
-    }
+/** @deprecated La majorité s'applique automatiquement ; le président ne départage que les égalités. */
+async function juryValidateMajorityDuels() {
+    /* no-op */
+}
+async function juryValidateOneMajorityDuel() {
+    /* no-op */
 }
 
 /** Onglet Mon classement : 5 premières positions (1 à 5), un menu déroulant par position avec tous les candidats ; si un candidat est resélectionné à une autre position, l'ancienne se vide. */

@@ -81,9 +81,40 @@
             box-sizing: border-box;
             z-index: 5;
         }
+        #duel-anim-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 10000;
+            background: #000;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            opacity: 0;
+            transition: opacity 0.5s ease;
+        }
+        #duel-anim-overlay.active {
+            display: flex;
+        }
+        #duel-anim-overlay.visible {
+            opacity: 1;
+        }
+        #duel-anim-video {
+            max-width: 100%;
+            max-height: 100%;
+            width: auto;
+            height: auto;
+            object-fit: contain;
+            background: #000;
+        }
+        body.duel-anim-playing .page {
+            visibility: hidden;
+        }
     </style>
 </head>
 <body>
+    <div id="duel-anim-overlay" aria-hidden="true">
+        <video id="duel-anim-video" playsinline></video>
+    </div>
     <div class="page active" style="max-width: 800px; margin: 0.7cm auto 0 auto; padding: var(--spacing-md); overflow: visible;">
         <p style="text-align: center; margin-bottom: var(--spacing-sm);">
             <a href="index.html" style="color: var(--primary-color); text-decoration: none; font-weight: 600;">← Retour à l'accueil</a>
@@ -108,12 +139,66 @@
     </div>
     <script type="module">
         import { db } from './firebase-init.js';
-        import { getDoc, doc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js";
+        import { getDoc, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js";
+        import { isLocalDuelVideoRef, getLocalDuelVideoObjectUrl } from './duel-video-local.js';
 
         let classementMalusByCandidate = {};
         let classementMalusDisabled = new Set();
         let hideFirstEnabled = false;
         let hideFirstScoreById = {};
+        let duelAnimPlaying = false;
+        let duelAnimCurrentToken = null;   // token en cours de lecture
+        let duelAnimConsumedToken = null;  // dernier token terminé (mémoire)
+        let duelAnimListenerReady = false; // ignore le 1er snapshot au chargement si déjà vu
+        let pendingClassementJob = null;
+        let duelAnimQueue = [];
+        let duelAnimObjectUrlToRevoke = null;
+        const DUEL_ANIM_TOKEN_KEY = 'duelAnimConsumedToken';
+
+        function readStoredDuelAnimToken() {
+            try {
+                const stored = sessionStorage.getItem(DUEL_ANIM_TOKEN_KEY);
+                return (stored != null && stored !== '') ? stored : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function rememberDuelAnimToken(token) {
+            duelAnimConsumedToken = token == null ? null : String(token);
+            try {
+                if (duelAnimConsumedToken != null) sessionStorage.setItem(DUEL_ANIM_TOKEN_KEY, duelAnimConsumedToken);
+            } catch (_) { /* ignore */ }
+        }
+
+        /** Désactive seulement si le token en base est encore celui qu'on vient de jouer (évite d'annuler un nouveau lancement). */
+        async function markDuelAnimationInactive(forToken) {
+            try {
+                const ref = doc(db, 'config', 'duelAnimation');
+                const snap = await getDoc(ref);
+                if (!snap.exists()) return;
+                const cur = snap.data() || {};
+                if (forToken != null && String(cur.token) !== String(forToken)) return;
+                if (cur.active !== true) return;
+                await setDoc(ref, { active: false, updatedAt: new Date() }, { merge: true });
+            } catch (e) {
+                console.warn('Impossible de désactiver duelAnimation', e);
+            }
+        }
+
+        async function resolveClassementDuelVideoUrl(refOrUrl) {
+            if (!refOrUrl) return '';
+            if (isLocalDuelVideoRef(refOrUrl)) {
+                return await getLocalDuelVideoObjectUrl(refOrUrl);
+            }
+            if (String(refOrUrl).startsWith('duelvideo:')) {
+                const id = String(refOrUrl).slice('duelvideo:'.length);
+                const snap = await getDoc(doc(db, 'duel_videos', id));
+                if (!snap.exists()) return '';
+                return snap.data().dataUrl || '';
+            }
+            return refOrUrl;
+        }
 
         function getScoreBase(entry) {
             const v = entry.score_affiché != null ? entry.score_affiché : (entry.score_appliqué != null ? entry.score_appliqué : (entry.score_base != null ? entry.score_base : 0));
@@ -622,30 +707,15 @@
             updateQualifiedZoneOverlay();
         }
 
-        (async () => {
-            const params = new URLSearchParams(window.location.search);
-            let classementId = params.get('id') && params.get('id').trim() ? params.get('id').trim() : null;
-            if (!classementId) {
-                try {
-                    const activationsSnap = await getDoc(doc(db, "config", "activations"));
-                    if (activationsSnap.exists() && activationsSnap.data().classementIdActif) {
-                        classementId = (activationsSnap.data().classementIdActif || '').trim();
-                    }
-                } catch (e) {
-                    console.warn('config/activations non disponible, usage ID par défaut', e);
-                }
-            }
-            if (!classementId) classementId = 'classement';
+        function sleep(ms) {
+            return new Promise(resolve => setTimeout(resolve, ms));
+        }
 
-            onSnapshot(doc(db, "classements", classementId), (snap) => {
-                if (!snap.exists()) {
+        async function applyClassementData(data) {
+            if (!data) {
                     render(null);
                     return;
                 }
-                const tbody = document.getElementById('classement-body');
-                if (tbody && tbody.querySelector('.rank-fly-up')) return;
-                const data = snap.data();
-                (async () => {
                     const roundId = data.code || null;
                     let malusMap = {};
                     if (roundId) {
@@ -672,7 +742,6 @@
                     if (Array.isArray(malusDisabledArrRaw)) {
                         classementMalusDisabled = new Set(malusDisabledArrRaw);
                     } else {
-                        // Par défaut : tous les candidats ont leurs malus désactivés (bouton rouge)
                         const allIds = entries.map(e => e.candidateId).filter(Boolean);
                         classementMalusDisabled = new Set(allIds);
                     }
@@ -684,7 +753,213 @@
                     lastClassementRoundId = roundId;
                     await loadHideFirstForRound(roundId);
                     render(data, duelWinnerIds);
-                })();
+        }
+
+        function queueOrApplyClassement(data) {
+            if (duelAnimPlaying) {
+                pendingClassementJob = () => applyClassementData(data);
+                return;
+            }
+            applyClassementData(data);
+        }
+
+        const DUEL_ANIM_FADE_MS = 500;
+        const DUEL_ANIM_WAIT_MS = 1000;
+
+        function cleanupDuelAnimationMedia() {
+            const video = document.getElementById('duel-anim-video');
+            if (video) {
+                try {
+                    video.pause();
+                    video.removeAttribute('src');
+                    video.load();
+                } catch (_) { /* ignore */ }
+            }
+            if (duelAnimObjectUrlToRevoke) {
+                try { URL.revokeObjectURL(duelAnimObjectUrlToRevoke); } catch (_) { /* ignore */ }
+                duelAnimObjectUrlToRevoke = null;
+            }
+        }
+
+        function hideDuelAnimationOverlayInstant() {
+            const overlay = document.getElementById('duel-anim-overlay');
+            cleanupDuelAnimationMedia();
+            if (overlay) {
+                overlay.classList.remove('visible');
+                overlay.classList.remove('active');
+                overlay.setAttribute('aria-hidden', 'true');
+            }
+            document.body.classList.remove('duel-anim-playing');
+        }
+
+        /** Fondu entrée/sortie de l'overlay noir + vidéo. */
+        function fadeDuelAnimationOverlay(toVisible) {
+            const overlay = document.getElementById('duel-anim-overlay');
+            if (!overlay) return Promise.resolve();
+            return new Promise((resolve) => {
+                overlay.style.transition = 'opacity ' + (DUEL_ANIM_FADE_MS / 1000) + 's ease';
+                if (toVisible) {
+                    overlay.classList.add('active');
+                    overlay.setAttribute('aria-hidden', 'false');
+                    // Force reflow puis fondu in
+                    void overlay.offsetWidth;
+                    requestAnimationFrame(() => {
+                        overlay.classList.add('visible');
+                    });
+                } else {
+                    overlay.classList.remove('visible');
+                }
+                setTimeout(resolve, DUEL_ANIM_FADE_MS + 40);
+            });
+        }
+
+        async function finishDuelAnimationAndFlush() {
+            const finishedToken = duelAnimCurrentToken;
+            const video = document.getElementById('duel-anim-video');
+            if (video) {
+                video.onended = null;
+                video.onerror = null;
+                try { video.pause(); } catch (_) { /* ignore */ }
+            }
+
+            // 0.5 s fondu de fermeture — puis seulement les 1 s d'attente
+            await fadeDuelAnimationOverlay(false);
+            cleanupDuelAnimationMedia();
+            const overlay = document.getElementById('duel-anim-overlay');
+            if (overlay) {
+                overlay.classList.remove('active');
+                overlay.setAttribute('aria-hidden', 'true');
+            }
+            document.body.classList.remove('duel-anim-playing');
+
+            await sleep(DUEL_ANIM_WAIT_MS);
+
+            if (duelAnimQueue.length > 0) {
+                const next = duelAnimQueue.shift();
+                await playDuelWinnerAnimation(next.videoUrl, 'queue-' + Date.now() + '-' + duelAnimQueue.length, true);
+                return;
+            }
+
+            rememberDuelAnimToken(finishedToken);
+            await markDuelAnimationInactive(finishedToken);
+            duelAnimPlaying = false;
+            duelAnimCurrentToken = null;
+            const job = pendingClassementJob;
+            pendingClassementJob = null;
+            if (job) {
+                try { await job(); } catch (e) { console.error(e); }
+            }
+        }
+
+        async function playDuelWinnerAnimation(videoRefOrUrl, token, fromQueue) {
+            if (!videoRefOrUrl) return;
+            if (!fromQueue) {
+                if (token == null) return;
+                // Déjà terminé ou déjà en cours pour ce token
+                if (String(token) === String(duelAnimConsumedToken)) return;
+                if (duelAnimPlaying && String(token) === String(duelAnimCurrentToken)) return;
+            }
+            duelAnimPlaying = true;
+            duelAnimCurrentToken = token != null ? String(token) : duelAnimCurrentToken;
+            const overlay = document.getElementById('duel-anim-overlay');
+            const video = document.getElementById('duel-anim-video');
+            if (!overlay || !video) {
+                duelAnimPlaying = false;
+                duelAnimCurrentToken = null;
+                return;
+            }
+
+            let playableUrl = '';
+            try {
+                playableUrl = await resolveClassementDuelVideoUrl(videoRefOrUrl);
+            } catch (e) {
+                console.error('Résolution vidéo duel', e);
+            }
+            if (!playableUrl) {
+                console.warn('Vidéo duel introuvable (local PC / cloud) :', videoRefOrUrl);
+                const failedToken = duelAnimCurrentToken;
+                duelAnimPlaying = false;
+                duelAnimCurrentToken = null;
+                hideDuelAnimationOverlayInstant();
+                rememberDuelAnimToken(failedToken);
+                await markDuelAnimationInactive(failedToken);
+                await sleep(DUEL_ANIM_WAIT_MS);
+                const job = pendingClassementJob;
+                pendingClassementJob = null;
+                if (job) {
+                    try { await job(); } catch (e) { console.error(e); }
+                }
+                return;
+            }
+            if (String(playableUrl).startsWith('blob:')) {
+                duelAnimObjectUrlToRevoke = playableUrl;
+            }
+
+            // Masquer le classement, préparer la 1re frame sans lecture (opacity 0)
+            document.body.classList.add('duel-anim-playing');
+            overlay.classList.remove('visible');
+            overlay.classList.add('active');
+            video.pause();
+            video.src = playableUrl;
+            video.currentTime = 0;
+
+            await new Promise((resolve) => {
+                let done = false;
+                const ready = () => {
+                    if (done) return;
+                    done = true;
+                    video.onloadeddata = null;
+                    video.onerror = null;
+                    clearTimeout(timeoutId);
+                    try { video.pause(); video.currentTime = 0; } catch (_) { /* ignore */ }
+                    resolve();
+                };
+                const timeoutId = setTimeout(ready, 4000);
+                video.onloadeddata = ready;
+                video.onerror = ready;
+                if (video.readyState >= 2) ready();
+            });
+
+            // 0.5 s fondu d'ouverture — la vidéo ne démarre qu'après
+            await fadeDuelAnimationOverlay(true);
+
+            const onDone = () => {
+                video.onended = null;
+                video.onerror = null;
+                finishDuelAnimationAndFlush();
+            };
+            video.onended = onDone;
+            video.onerror = onDone;
+            try { video.currentTime = 0; } catch (_) { /* ignore */ }
+            const playPromise = video.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(() => onDone());
+            }
+        }
+
+        (async () => {
+            const params = new URLSearchParams(window.location.search);
+            let classementId = params.get('id') && params.get('id').trim() ? params.get('id').trim() : null;
+            if (!classementId) {
+                try {
+                    const activationsSnap = await getDoc(doc(db, "config", "activations"));
+                    if (activationsSnap.exists() && activationsSnap.data().classementIdActif) {
+                        classementId = (activationsSnap.data().classementIdActif || '').trim();
+                    }
+                } catch (e) {
+                    console.warn('config/activations non disponible, usage ID par défaut', e);
+                }
+            }
+            if (!classementId) classementId = 'classement';
+
+            onSnapshot(doc(db, "classements", classementId), (snap) => {
+                if (!snap.exists()) {
+                    queueOrApplyClassement(null);
+                    return;
+                }
+                const tbody = document.getElementById('classement-body');
+                if (tbody && tbody.querySelector('.rank-fly-up')) return;
+                queueOrApplyClassement(snap.data());
             }, (err) => {
                 console.error('Erreur classement', err);
                 const loadingEl = document.getElementById('classement-loading');
@@ -695,51 +970,14 @@
 
             // Rafraîchissement de secours (onSnapshot suffit pour le temps réel ; on ne coupe jamais une animation)
             const refreshClassement = async () => {
-                if (animationsInProgress > 0) return;
+                if (animationsInProgress > 0 || duelAnimPlaying) return;
                 try {
                     const snap = await getDoc(doc(db, "classements", classementId));
                     if (!snap.exists()) {
                         render(null);
                         return;
                     }
-                    const data = snap.data();
-                    const roundId = data.code || null;
-                    let malusMap = {};
-                    if (roundId) {
-                        try {
-                            const malusSnap = await getDoc(doc(db, "config", "malus"));
-                            const malusData = malusSnap.exists() ? malusSnap.data() : {};
-                            const byRound = malusData.byRound || {};
-                            const byCandidate = byRound[roundId] || {};
-                            Object.keys(byCandidate).forEach(cid => {
-                                const list = Array.isArray(byCandidate[cid]) ? byCandidate[cid] : [];
-                                const total = list.reduce((s, m) => {
-                                    const v = typeof m.points === 'number' ? m.points : parseFloat(m.points) || 0;
-                                    return s + v;
-                                }, 0);
-                                if (total > 0) malusMap[cid] = total;
-                            });
-                        } catch (e) {
-                            console.error('Erreur chargement malus pour refresh classement', e);
-                        }
-                    }
-                    classementMalusByCandidate = malusMap;
-                    const malusDisabledArrRaw = Array.isArray(data.malusDisabled) ? data.malusDisabled : null;
-                    const entries = ensureArray(data.entries || []);
-                    if (Array.isArray(malusDisabledArrRaw)) {
-                        classementMalusDisabled = new Set(malusDisabledArrRaw);
-                    } else {
-                        const allIds = entries.map(e => e.candidateId).filter(Boolean);
-                        classementMalusDisabled = new Set(allIds);
-                    }
-                    const rawDuelWinnerIds = await getDuelWinnerIds(roundId) || [];
-                    const duelBonusEnabled = Array.isArray(data.duelBonusEnabled) ? data.duelBonusEnabled : [];
-                    const duelWinnerIds = rawDuelWinnerIds.filter(id => duelBonusEnabled.includes(id));
-                    const n = await getQualifyCountForRound(roundId, entries.length);
-                    currentQualifyCount = n;
-                    lastClassementRoundId = roundId;
-                    await loadHideFirstForRound(roundId);
-                    render(data, duelWinnerIds);
+                    await applyClassementData(snap.data());
                 } catch (e) {
                     console.warn('Rafraîchissement classement:', e);
                 }
@@ -747,9 +985,48 @@
             setInterval(refreshClassement, 45000);
 
             onSnapshot(doc(db, "config", "rounds"), async () => {
+                if (duelAnimPlaying) {
+                    // Ne pas écraser un flush classement déjà en attente
+                    if (!pendingClassementJob && lastRenderData) {
+                        pendingClassementJob = async () => {
+                            await loadHideFirstForRound(lastClassementRoundId);
+                            render(lastRenderData, lastRenderDuelWinnerIds);
+                        };
+                    }
+                    return;
+                }
                 if (animationsInProgress > 0 || !lastRenderData) return;
                 await loadHideFirstForRound(lastClassementRoundId);
                 render(lastRenderData, lastRenderDuelWinnerIds);
+            });
+
+            onSnapshot(doc(db, 'config', 'duelAnimation'), (snap) => {
+                if (!snap.exists()) return;
+                const d = snap.data() || {};
+                if (!d.active || !d.videoUrl || d.token == null) return;
+
+                // Au tout premier snapshot après refresh : si c'est l'ancienne anim, on ignore + on désactive
+                if (!duelAnimListenerReady) {
+                    duelAnimListenerReady = true;
+                    const stored = readStoredDuelAnimToken();
+                    if (stored != null && String(d.token) === String(stored)) {
+                        rememberDuelAnimToken(d.token);
+                        markDuelAnimationInactive(d.token);
+                        return;
+                    }
+                }
+
+                if (String(d.token) === String(duelAnimConsumedToken)) return;
+                if (duelAnimPlaying && String(d.token) === String(duelAnimCurrentToken)) return;
+
+                duelAnimQueue = Array.isArray(d.queue)
+                    ? d.queue.filter(item => item && item.videoUrl).map(item => ({
+                        videoUrl: item.videoUrl,
+                        candidateId: item.candidateId || null,
+                        duelId: item.duelId || null
+                    }))
+                    : [];
+                playDuelWinnerAnimation(d.videoUrl, d.token, false).catch((e) => console.error(e));
             });
 
             window.addEventListener('resize', () => fitTableToViewport());

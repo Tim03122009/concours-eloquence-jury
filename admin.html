@@ -2085,6 +2085,15 @@
             <p style="color: var(--text-secondary); margin-bottom: 20px;">
                 Sélectionnez un tour de type Duels, puis ajoutez des duels un par un. Pour chaque duel, choisissez manuellement les deux candidats et le gagnant. Vous pouvez supprimer un duel individuellement.
             </p>
+            <div id="duels-auto-anim-wrap" style="display: none; margin-bottom: 16px; padding: 14px 16px; border: 2px solid var(--border-color); border-radius: 8px; background: var(--input-bg);">
+                <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; color: var(--text-color);">
+                    <input type="checkbox" id="duels-auto-play-animation" onchange="toggleDuelsAutoPlayAnimation(this.checked)" style="margin-top: 3px; width: 18px; height: 18px; flex-shrink: 0;">
+                    <span>
+                        <strong>Déclencher automatiquement l’animation à la validation</strong><br>
+                        <span style="color: var(--text-secondary); font-size: 0.95em;">Quand un gagnant est déclaré et qu’une vidéo est associée, l’animation se lance sur le classement projecteur.</span>
+                    </span>
+                </label>
+            </div>
             <div style="margin-bottom: 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 15px;">
                 <div style="display: flex; align-items: center; gap: 10px;">
                     <label for="duels-round-select" style="color: var(--text-color); font-weight: 600;">Tour (Duels) :</label>
@@ -2099,7 +2108,7 @@
                     <input type="checkbox" id="duels-majority-vote-enabled" onchange="toggleDuelsMajorityVote(this.checked)" style="margin-top: 3px; width: 18px; height: 18px; flex-shrink: 0;">
                     <span>
                         <strong>Vote à la majorité des jurys</strong><br>
-                        <span style="color: var(--text-secondary); font-size: 0.95em;">Chaque juré (président inclus) choisit un gagnant pour chaque duel. Quand tous ont voté, le président voit la majorité et valide le résultat. En cas d’égalité, les deux candidats apparaissent en jaune et le président départage après concertation.</span>
+                        <span style="color: var(--text-secondary); font-size: 0.95em;">Chaque juré (président inclus) choisit un gagnant (2 clics : ✓ puis confirmer ; clic ailleurs annule). Un duel est tranché dès que tous les jurys ont voté ce duel. En cas d’égalité, le président départage d’un clic.</span>
                     </span>
                 </label>
                 <p id="duels-majority-status" style="display: none; margin: 10px 0 0 28px; color: var(--text-secondary); font-size: 0.95em;"></p>
@@ -2383,8 +2392,14 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/gh/davidshimjs/qrcodejs@gh-pages/qrcode.min.js"></script>
     <script type="module">
-        import { db } from './firebase-init.js';
+        import { db, storage } from './firebase-init.js';
         import { collection, getDocs, deleteDoc, doc, setDoc, getDoc, addDoc, query, where, writeBatch, onSnapshot, serverTimestamp, updateDoc, deleteField } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js";
+        import { ref as storageRef, uploadBytesResumable, getDownloadURL } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-storage.js";
+        import {
+            isLocalDuelVideoRef,
+            saveLocalDuelVideo,
+            deleteLocalDuelVideo
+        } from './duel-video-local.js';
 
         let CANDIDATES = [];
         let ROUNDS = [];
@@ -6887,11 +6902,13 @@
         let podiumFinalList = null;     // Classement final (avec bonus et points activés) pour l'onglet Podium uniquement
         let podiumFinalListRound = null;
         let duelDisplayRound = null; // Tour affiché dans l'onglet Duels
-        let duelsList = []; // Liste des duels : [ { duelId, candidate1Id, candidate2Id, winnerId } ]
+        let duelsList = []; // Liste des duels : [ { duelId, candidate1Id, candidate2Id, winnerId, candidate1VideoUrl, candidate2VideoUrl } ]
         let duelsMajorityVoteEnabled = false;
         let duelsMajorityValidated = false;
+        let duelsAutoPlayWinnerAnimation = false;
         let duelsVotes = {}; // { [juryId]: { [duelId]: winnerId } }
         let duelsTieBreakers = {}; // { [duelId]: winnerId }
+        let duelsPendingWinnerByIndex = {}; // réservé (plus utilisé pour le double-clic admin)
         let activationClassementRoundId = null; // Tour (Classement) pour l'onglet Activation classements
         let activationClassementId = null; // ID du document classement
         
@@ -7918,14 +7935,348 @@
             const d = data || {};
             duelsMajorityVoteEnabled = d.majorityVoteEnabled === true;
             duelsMajorityValidated = d.majorityValidated === true;
+            duelsAutoPlayWinnerAnimation = d.autoPlayWinnerAnimation === true;
             duelsVotes = (d.votes && typeof d.votes === 'object') ? { ...d.votes } : {};
             duelsTieBreakers = (d.tieBreakers && typeof d.tieBreakers === 'object') ? { ...d.tieBreakers } : {};
             const optWrap = document.getElementById('duels-majority-option-wrap');
             const optCb = document.getElementById('duels-majority-vote-enabled');
+            const autoWrap = document.getElementById('duels-auto-anim-wrap');
+            const autoCb = document.getElementById('duels-auto-play-animation');
             if (optWrap) optWrap.style.display = 'block';
             if (optCb) optCb.checked = duelsMajorityVoteEnabled;
+            if (autoWrap) autoWrap.style.display = 'block';
+            if (autoCb) autoCb.checked = duelsAutoPlayWinnerAnimation;
             updateDuelsMajorityStatus();
         }
+
+        function recomputeDuelsMajorityValidated() {
+            const complete = (duelsList || []).filter(d => d.candidate1Id && d.candidate2Id);
+            duelsMajorityValidated = complete.length > 0 && complete.every(d => !!d.winnerId);
+            return duelsMajorityValidated;
+        }
+
+        function getDuelWinnerVideoRef(duel) {
+            if (!duel || !duel.winnerId) return '';
+            if (duel.winnerId === duel.candidate1Id) return duel.candidate1VideoUrl || '';
+            if (duel.winnerId === duel.candidate2Id) return duel.candidate2VideoUrl || '';
+            return '';
+        }
+
+        /** true s'il y a une vidéo gagnant (URL http(s), duelvideo:, localvideo:). */
+        function getDuelWinnerVideoUrl(duel) {
+            return getDuelWinnerVideoRef(duel);
+        }
+
+        async function triggerDuelWinnerAnimation(duel, roundId) {
+            const videoRef = getDuelWinnerVideoRef(duel);
+            if (!duel || !videoRef) return false;
+            try {
+                // On envoie la référence telle quelle (localvideo: / duelvideo: / https…).
+                // classement.html résout en local sur le PC projecteur.
+                await setDoc(doc(db, 'config', 'duelAnimation'), {
+                    token: Date.now(),
+                    active: true,
+                    videoUrl: videoRef,
+                    candidateId: duel.winnerId || null,
+                    duelId: duel.duelId || null,
+                    roundId: roundId || duelDisplayRound || activeRoundId || null,
+                    queue: [],
+                    updatedAt: new Date()
+                });
+                return true;
+            } catch (e) {
+                console.error(e);
+                return false;
+            }
+        }
+
+        window.toggleDuelsAutoPlayAnimation = async function(enabled) {
+            const roundId = duelDisplayRound || activeRoundId;
+            if (!roundId || !isDuelsRound(ROUNDS.find(r => r.id === roundId))) {
+                const autoCb = document.getElementById('duels-auto-play-animation');
+                if (autoCb) autoCb.checked = false;
+                await customAlert('Sélectionnez un tour de type Duels.');
+                return;
+            }
+            duelsAutoPlayWinnerAnimation = !!enabled;
+            try {
+                await setDoc(doc(db, 'duel_results', roundId), {
+                    roundId,
+                    autoPlayWinnerAnimation: duelsAutoPlayWinnerAnimation,
+                    updatedAt: new Date()
+                }, { merge: true });
+            } catch (e) {
+                console.error(e);
+                duelsAutoPlayWinnerAnimation = !enabled;
+                const autoCb = document.getElementById('duels-auto-play-animation');
+                if (autoCb) autoCb.checked = duelsAutoPlayWinnerAnimation;
+                await customAlert('Erreur lors de l\'enregistrement de l\'option : ' + (e.message || e));
+            }
+        };
+
+        /** Index ouvert pour les actions ✕ / ✓ d'une vidéo déjà présente : "duelIndex:which" */
+        let duelVideoActionOpenKey = null;
+        /** Empêche le listener Firestore d'écraser les URLs pendant un upload. */
+        let duelVideoUploadInProgress = false;
+        /** "duelIndex:which" pendant l'upload (UI ⏳). */
+        let duelVideoUploadingKey = null;
+        /** Progression : { bytesTransferred, totalBytes, mode } */
+        let duelVideoUploadProgress = null;
+        let duelVideoProgressRenderTimer = null;
+
+        const DUEL_VIDEO_FIRESTORE_MAX_BYTES = 750 * 1024; // limite pratique document Firestore (~1 Mo)
+
+        function formatDuelVideoBytes(n) {
+            const v = Math.max(0, Number(n) || 0);
+            if (v < 1024) return v + ' o';
+            if (v < 1024 * 1024) return (Math.round((v / 1024) * 10) / 10) + ' Ko';
+            return (Math.round((v / (1024 * 1024)) * 100) / 100) + ' Mo';
+        }
+
+        function setDuelVideoUploadProgress(bytesTransferred, totalBytes, mode) {
+            const total = Math.max(0, Number(totalBytes) || 0);
+            const done = Math.min(total, Math.max(0, Number(bytesTransferred) || 0));
+            duelVideoUploadProgress = {
+                bytesTransferred: done,
+                totalBytes: total,
+                remaining: Math.max(0, total - done),
+                mode: mode || ''
+            };
+            // Évite de re-render à chaque octet : throttle ~200 ms
+            if (duelVideoProgressRenderTimer) return;
+            duelVideoProgressRenderTimer = setTimeout(() => {
+                duelVideoProgressRenderTimer = null;
+                renderDuelsList();
+            }, 200);
+        }
+
+        function clearDuelVideoUploadProgress() {
+            if (duelVideoProgressRenderTimer) {
+                clearTimeout(duelVideoProgressRenderTimer);
+                duelVideoProgressRenderTimer = null;
+            }
+            duelVideoUploadProgress = null;
+        }
+
+        function formatStorageUploadError(e) {
+            const code = (e && e.code) ? String(e.code) : '';
+            const msg = (e && e.message) ? String(e.message) : String(e || 'erreur inconnue');
+            if (code.includes('unauthorized') || code.includes('permission') || /permission|unauthorized/i.test(msg)) {
+                return 'Accès Storage refusé. Activez Storage dans la console Firebase et publiez storage.rules, ou utilisez une vidéo < 750 Ko (repli Firestore).\n(détail : ' + msg + ')';
+            }
+            if (code.includes('retry-limit') || /cors|network|failed to fetch/i.test(msg)) {
+                return 'Échec réseau/CORS Storage. Réessayez, ou utilisez une vidéo < 750 Ko.\n(détail : ' + msg + ')';
+            }
+            return 'Erreur lors du téléversement : ' + msg;
+        }
+
+        function readFileAsDataURL(file, onProgress) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onprogress = (ev) => {
+                    if (ev.lengthComputable && typeof onProgress === 'function') {
+                        onProgress(ev.loaded, ev.total);
+                    }
+                };
+                reader.onload = () => {
+                    if (typeof onProgress === 'function') onProgress(file.size, file.size);
+                    resolve(reader.result);
+                };
+                reader.onerror = () => reject(reader.error || new Error('Lecture fichier impossible'));
+                reader.readAsDataURL(file);
+            });
+        }
+
+        const STORAGE_NO_PROGRESS_MS = 8000;  // si 0 octet envoyé pendant 8 s → abandon Storage
+        const STORAGE_TOTAL_TIMEOUT_MS = 25000;
+
+        async function tryUploadToFirebaseStorage(file, roundId, duelId, candidateId) {
+            setDuelVideoUploadProgress(0, file.size, 'Storage…');
+            const path = `duel-animations/${roundId}/${duelId}/${candidateId}_${Date.now()}`;
+            const fileRef = storageRef(storage, path);
+            const task = uploadBytesResumable(fileRef, file, {
+                contentType: file.type || 'video/mp4'
+            });
+            await new Promise((resolve, reject) => {
+                let lastBytes = 0;
+                let lastProgressAt = Date.now();
+                const clearTimers = () => {
+                    clearInterval(noProgressTimer);
+                    clearTimeout(totalTimer);
+                };
+                const abortStorage = (reason) => {
+                    clearTimers();
+                    try { task.cancel(); } catch (_) { /* ignore */ }
+                    reject(Object.assign(new Error(reason), { code: reason }));
+                };
+                const noProgressTimer = setInterval(() => {
+                    // Bloqué à 0 o = Storage HS / règles / CORS — ne pas attendre 5 min
+                    if (lastBytes === 0 && (Date.now() - lastProgressAt) >= STORAGE_NO_PROGRESS_MS) {
+                        abortStorage('storage/timeout-no-progress');
+                    }
+                }, 500);
+                const totalTimer = setTimeout(() => abortStorage('storage/timeout'), STORAGE_TOTAL_TIMEOUT_MS);
+                task.on('state_changed',
+                    (snap) => {
+                        const done = snap.bytesTransferred || 0;
+                        if (done > lastBytes) {
+                            lastBytes = done;
+                            lastProgressAt = Date.now();
+                        }
+                        setDuelVideoUploadProgress(done, snap.totalBytes || file.size, 'Storage');
+                    },
+                    (err) => {
+                        clearTimers();
+                        reject(err);
+                    },
+                    () => {
+                        clearTimers();
+                        setDuelVideoUploadProgress(file.size, file.size, 'Storage');
+                        resolve();
+                    }
+                );
+            });
+            return await getDownloadURL(task.snapshot.ref);
+        }
+
+        async function uploadDuelVideoToFirestoreFallback(file, roundId, duelId, candidateId) {
+            if (file.size > DUEL_VIDEO_FIRESTORE_MAX_BYTES) {
+                throw new Error(
+                    'Firebase Storage ne répond pas, et le fichier est trop gros pour le repli (' +
+                    formatDuelVideoBytes(file.size) + ' / max ' + formatDuelVideoBytes(DUEL_VIDEO_FIRESTORE_MAX_BYTES) +
+                    '). Compressez sous 750 Ko, ou activez Storage dans la console Firebase.'
+                );
+            }
+            setDuelVideoUploadProgress(0, file.size, 'Firestore…');
+            const dataUrl = await readFileAsDataURL(file, (loaded, total) => {
+                setDuelVideoUploadProgress(loaded, total, 'Firestore');
+            });
+            if (typeof dataUrl !== 'string' || dataUrl.length < 32) {
+                throw new Error('Lecture de la vidéo impossible.');
+            }
+            const videoDocId = `${roundId}_${duelId}_${candidateId}`.replace(/[^\w\-]+/g, '_');
+            await setDoc(doc(db, 'duel_videos', videoDocId), {
+                roundId,
+                duelId,
+                candidateId,
+                contentType: file.type || 'video/mp4',
+                byteSize: file.size,
+                dataUrl,
+                updatedAt: new Date()
+            });
+            setDuelVideoUploadProgress(file.size, file.size, 'Firestore');
+            return 'duelvideo:' + videoDocId;
+        }
+
+        async function uploadDuelVideoToLocalPc(file, roundId, duelId, candidateId) {
+            setDuelVideoUploadProgress(0, file.size, 'Local PC…');
+            const videoDocId = `${roundId}_${duelId}_${candidateId}`.replace(/[^\w\-]+/g, '_');
+            // Progression indicative (écriture disque navigateur)
+            setDuelVideoUploadProgress(Math.floor(file.size * 0.4), file.size, 'Local PC');
+            const ref = await saveLocalDuelVideo(videoDocId, file);
+            setDuelVideoUploadProgress(file.size, file.size, 'Local PC');
+            return ref;
+        }
+
+        async function uploadDuelVideoGetUrl(file, roundId, duelId, candidateId) {
+            // Gros fichiers : lecture locale sur le PC relié au vidéoprojecteur (IndexedDB)
+            if (file.size > DUEL_VIDEO_FIRESTORE_MAX_BYTES) {
+                return await uploadDuelVideoToLocalPc(file, roundId, duelId, candidateId);
+            }
+            // Petits fichiers : Firestore (ou Storage si disponible)
+            try {
+                return await uploadDuelVideoToFirestoreFallback(file, roundId, duelId, candidateId);
+            } catch (firestoreErr) {
+                console.warn('[duel video] Repli Firestore échoué, essai Storage puis local', firestoreErr);
+            }
+            try {
+                return await tryUploadToFirebaseStorage(file, roundId, duelId, candidateId);
+            } catch (storageErr) {
+                console.warn('[duel video] Storage indisponible — bascule local PC', storageErr);
+                return await uploadDuelVideoToLocalPc(file, roundId, duelId, candidateId);
+            }
+        }
+
+        window.uploadDuelCandidateVideo = async function(duelIndex, which) {
+            if (duelIndex < 0 || duelIndex >= duelsList.length) return;
+            if (duelVideoUploadInProgress) {
+                await customAlert('Un téléversement est déjà en cours. Patientez…');
+                return;
+            }
+            const duel = duelsList[duelIndex];
+            const candidateId = which === 1 ? duel.candidate1Id : duel.candidate2Id;
+            if (!candidateId || !duel.duelId) {
+                await customAlert('Choisissez d\'abord les deux candidats du duel.');
+                return;
+            }
+            const roundId = duelDisplayRound || activeRoundId;
+            if (!roundId) return;
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'video/*';
+            // Garder une référence pour éviter le GC du input avant onchange (certains navigateurs).
+            window.__duelVideoFileInput = input;
+            input.onchange = async () => {
+                const file = input.files && input.files[0];
+                window.__duelVideoFileInput = null;
+                if (!file) return;
+                const uploadKey = duelIndex + ':' + which;
+                duelVideoUploadInProgress = true;
+                duelVideoUploadingKey = uploadKey;
+                duelVideoActionOpenKey = null;
+                setDuelVideoUploadProgress(0, file.size, 'Préparation');
+                renderDuelsList();
+                try {
+                    const url = await uploadDuelVideoGetUrl(file, roundId, duel.duelId, candidateId);
+                    const live = duelsList.find(d => d.duelId === duel.duelId) || duel;
+                    if (which === 1) live.candidate1VideoUrl = url;
+                    else live.candidate2VideoUrl = url;
+                    await saveDuelsSilently();
+                    duelVideoUploadingKey = null;
+                    duelVideoUploadInProgress = false;
+                    clearDuelVideoUploadProgress();
+                    renderDuelsList();
+                } catch (e) {
+                    console.error('[duel video upload]', e);
+                    duelVideoUploadingKey = null;
+                    duelVideoUploadInProgress = false;
+                    clearDuelVideoUploadProgress();
+                    renderDuelsList();
+                    await customAlert(e && e.message ? e.message : formatStorageUploadError(e));
+                }
+            };
+            input.click();
+        };
+
+        window.removeDuelCandidateVideo = async function(duelIndex, which) {
+            if (duelIndex < 0 || duelIndex >= duelsList.length) return;
+            const duel = duelsList[duelIndex];
+            const prev = which === 1 ? duel.candidate1VideoUrl : duel.candidate2VideoUrl;
+            if (isLocalDuelVideoRef(prev)) {
+                try { await deleteLocalDuelVideo(prev); } catch (e) { console.warn(e); }
+            }
+            if (which === 1) duel.candidate1VideoUrl = '';
+            else duel.candidate2VideoUrl = '';
+            duelVideoActionOpenKey = null;
+            renderDuelsList();
+            await saveDuelsSilently();
+        };
+
+        window.launchDuelWinnerAnimation = async function(duelIndex) {
+            if (duelIndex < 0 || duelIndex >= duelsList.length) return;
+            const duel = duelsList[duelIndex];
+            const roundId = duelDisplayRound || activeRoundId;
+            if (!duel.winnerId) {
+                await customAlert('Déclarez d\'abord un gagnant.');
+                return;
+            }
+            if (!getDuelWinnerVideoUrl(duel)) {
+                await customAlert('Aucune vidéo pour le gagnant. Téléversez une animation pour ce candidat.');
+                return;
+            }
+            const ok = await triggerDuelWinnerAnimation(duel, roundId);
+            if (!ok) await customAlert('Impossible de lancer l\'animation.');
+        };
 
         function updateDuelsMajorityStatus() {
             const statusEl = document.getElementById('duels-majority-status');
@@ -7944,10 +8295,12 @@
                 if (duelIds.length > 0 && duelIds.every(id => votes[id])) complete += 1;
             });
             statusEl.style.display = 'block';
+            const validatedCount = (duelsList || []).filter(d => d.candidate1Id && d.candidate2Id && d.winnerId).length;
+            const duelTotal = (duelsList || []).filter(d => d.candidate1Id && d.candidate2Id).length;
             if (duelsMajorityValidated) {
-                statusEl.textContent = 'Résultat validé par le président (' + complete + '/' + juriesOnRound.length + ' jurys avaient voté).';
+                statusEl.textContent = 'Tous les duels sont validés (' + complete + '/' + juriesOnRound.length + ' jurys avaient voté).';
             } else {
-                statusEl.textContent = 'Votes complets : ' + complete + ' / ' + juriesOnRound.length + ' jurys' + (duelIds.length ? ' (' + duelIds.length + ' duel' + (duelIds.length > 1 ? 's' : '') + ')' : '') + '.';
+                statusEl.textContent = 'Votes complets : ' + complete + ' / ' + juriesOnRound.length + ' jurys. Duels validés : ' + validatedCount + ' / ' + duelTotal + '.';
             }
         }
 
@@ -7994,13 +8347,17 @@
                 duelsList = [];
                 duelsMajorityVoteEnabled = false;
                 duelsMajorityValidated = false;
+                duelsAutoPlayWinnerAnimation = false;
                 duelsVotes = {};
                 duelsTieBreakers = {};
+                duelsPendingWinnerByIndex = {};
                 if (emptyMsg) emptyMsg.textContent = 'Sélectionnez un tour de type Duels.';
                 if (emptyMsg) emptyMsg.style.display = 'block';
                 if (listEl) listEl.style.display = 'none';
                 if (addBtn) addBtn.disabled = true;
                 if (optWrap) optWrap.style.display = 'none';
+                const autoWrap = document.getElementById('duels-auto-anim-wrap');
+                if (autoWrap) autoWrap.style.display = 'none';
                 return;
             }
             if (typeof loadJuries === 'function') {
@@ -8023,8 +8380,20 @@
             }
             duelsListener = onSnapshot(doc(db, "duel_results", roundId), (snap) => {
                 if (!snap.exists()) return;
+                // Ne pas écraser l'UI / URLs locales pendant un upload vidéo
+                if (duelVideoUploadInProgress) return;
                 const data2 = snap.data() || {};
-                duelsList = Array.isArray(data2.duels) ? [...data2.duels] : [];
+                const incoming = Array.isArray(data2.duels) ? data2.duels.map(d => ({ ...d })) : [];
+                // Préserver les URLs vidéo locales si le snapshot arrive sans elles (course save)
+                const prevById = {};
+                (duelsList || []).forEach(d => { if (d && d.duelId) prevById[d.duelId] = d; });
+                incoming.forEach(d => {
+                    const prev = prevById[d.duelId];
+                    if (!prev) return;
+                    if (!d.candidate1VideoUrl && prev.candidate1VideoUrl) d.candidate1VideoUrl = prev.candidate1VideoUrl;
+                    if (!d.candidate2VideoUrl && prev.candidate2VideoUrl) d.candidate2VideoUrl = prev.candidate2VideoUrl;
+                });
+                duelsList = incoming;
                 applyDuelsDocMeta(data2);
                 const emptyMsg2 = document.getElementById('duels-empty-msg');
                 const listEl2 = document.getElementById('duels-list');
@@ -8048,7 +8417,9 @@
                 duelId: 'duel_' + Date.now(),
                 candidate1Id: '',
                 candidate2Id: '',
-                winnerId: null
+                winnerId: null,
+                candidate1VideoUrl: '',
+                candidate2VideoUrl: ''
             });
             document.getElementById('duels-empty-msg').style.display = 'none';
             document.getElementById('duels-list').style.display = 'block';
@@ -8103,11 +8474,13 @@
             const sameCandidate = duelsList.filter(d => d.candidate1Id && d.candidate2Id && d.candidate1Id === d.candidate2Id);
             if (sameCandidate.length > 0) return;
             try {
+                recomputeDuelsMajorityValidated();
                 await setDoc(doc(db, "duel_results", roundId), {
                     roundId,
                     duels: duelsList,
                     majorityVoteEnabled: duelsMajorityVoteEnabled === true,
                     majorityValidated: duelsMajorityValidated === true,
+                    autoPlayWinnerAnimation: duelsAutoPlayWinnerAnimation === true,
                     votes: duelsVotes || {},
                     tieBreakers: duelsTieBreakers || {},
                     updatedAt: new Date()
@@ -8143,12 +8516,15 @@
                 d.candidate1Id = value || '';
                 if (d.candidate2Id === d.candidate1Id) d.candidate2Id = '';
                 d.winnerId = null;
+                d.candidate1VideoUrl = '';
             }
             if (which === 2) {
                 d.candidate2Id = value || '';
                 if (d.candidate1Id === d.candidate2Id) d.candidate1Id = '';
                 d.winnerId = null;
+                d.candidate2VideoUrl = '';
             }
+            delete duelsPendingWinnerByIndex[duelIndex];
             clearVotesForDuel(d.duelId);
             renderDuelsList();
             saveDuelsSilently();
@@ -8159,9 +8535,28 @@
             const d = duelsList[duelIndex];
             if (winnerId !== d.candidate1Id && winnerId !== d.candidate2Id) return;
             d.winnerId = winnerId;
+            delete duelsPendingWinnerByIndex[duelIndex];
+            recomputeDuelsMajorityValidated();
             renderDuelsList();
             await saveDuelsSilently();
+            if (duelsAutoPlayWinnerAnimation && getDuelWinnerVideoUrl(d)) {
+                await triggerDuelWinnerAnimation(d, duelDisplayRound || activeRoundId);
+            }
         };
+
+        function styleAdminDuelWinnerBtn(isWinner, isLoser) {
+            let bg = 'var(--input-bg)';
+            let color = 'var(--text-color)';
+            let border = '2px solid var(--border-color)';
+            if (isWinner) {
+                bg = 'var(--success-color)';
+                color = 'white';
+            } else if (isLoser) {
+                bg = 'var(--danger-color)';
+                color = 'white';
+            }
+            return `padding: 8px 16px; border-radius: 6px; border: ${border}; background: ${bg}; color: ${color}; cursor: pointer; font-weight: 600;`;
+        }
 
         function renderDuelsList() {
             const listEl = document.getElementById('duels-list');
@@ -8173,7 +8568,9 @@
                 const c1 = CANDIDATES.find(c => c.id === duel.candidate1Id);
                 const c2 = CANDIDATES.find(c => c.id === duel.candidate2Id);
                 const card = document.createElement('div');
-                card.style.cssText = 'display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 14px; margin-bottom: 10px; border: 2px solid var(--border-color); border-radius: 8px; background: var(--input-bg);';
+                card.style.cssText = 'display: flex; flex-direction: column; gap: 12px; padding: 14px; margin-bottom: 10px; border: 2px solid var(--border-color); border-radius: 8px; background: var(--input-bg);';
+                const topRow = document.createElement('div');
+                topRow.style.cssText = 'display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;';
                 const sel1 = document.createElement('select');
                 sel1.style.cssText = 'padding: 6px 10px; border: 2px solid var(--border-color); border-radius: 6px; background: var(--input-bg); color: var(--text-color); min-width: 140px;';
                 sel1.innerHTML = '<option value="">-- Candidat 1 --</option>' + candidatesInRound.map(c => `<option value="${c.id}" ${duel.candidate1Id === c.id ? 'selected' : ''}>${(c.name || c.id).replace(/</g, '&lt;')}</option>`).join('');
@@ -8187,18 +8584,20 @@
                 left.style.display = 'flex';
                 left.style.alignItems = 'center';
                 left.style.gap = '10px';
+                left.style.flexWrap = 'wrap';
                 left.innerHTML = `<span style="font-weight: 600; color: var(--text-color); min-width: 50px;">Duel ${i + 1}</span>`;
                 left.appendChild(sel1);
                 left.appendChild(document.createTextNode(' vs '));
                 left.appendChild(sel2);
-                card.appendChild(left);
+                topRow.appendChild(left);
                 const center = document.createElement('span');
                 center.style.display = 'flex';
                 center.style.gap = '10px';
                 center.style.alignItems = 'center';
+                center.style.flexWrap = 'wrap';
                 if (duel.candidate1Id && duel.candidate2Id) {
-                    if (duelsMajorityVoteEnabled && !duelsMajorityValidated) {
-                        center.innerHTML = '<span style="color: var(--text-secondary);">Gagnant : vote majoritaire en cours (les jurys choisissent ; le président valide)</span>';
+                    if (duelsMajorityVoteEnabled && !duel.winnerId) {
+                        center.innerHTML = '<span style="color: var(--text-secondary);">Gagnant : vote majoritaire en cours (majorité auto ; président seulement si égalité)</span>';
                     } else {
                         center.innerHTML = '<label style="color: var(--text-color);">Gagnant :</label>';
                         const is1Winner = duel.winnerId === duel.candidate1Id;
@@ -8206,12 +8605,12 @@
                         const btn1 = document.createElement('button');
                         btn1.type = 'button';
                         btn1.textContent = c1 ? c1.name : duel.candidate1Id;
-                        btn1.style.cssText = `padding: 8px 16px; border-radius: 6px; border: 2px solid var(--border-color); background: ${is1Winner ? 'var(--success-color)' : (duel.winnerId ? 'var(--danger-color)' : 'var(--input-bg)')}; color: ${is1Winner || (duel.winnerId && !is1Winner) ? 'white' : 'var(--text-color)'}; cursor: pointer; font-weight: 600;`;
+                        btn1.style.cssText = styleAdminDuelWinnerBtn(is1Winner, !!duel.winnerId && !is1Winner);
                         btn1.onclick = () => setDuelWinner(i, duel.candidate1Id);
                         const btn2 = document.createElement('button');
                         btn2.type = 'button';
                         btn2.textContent = c2 ? c2.name : duel.candidate2Id;
-                        btn2.style.cssText = `padding: 8px 16px; border-radius: 6px; border: 2px solid var(--border-color); background: ${is2Winner ? 'var(--success-color)' : (duel.winnerId ? 'var(--danger-color)' : 'var(--input-bg)')}; color: ${is2Winner || (duel.winnerId && !is2Winner) ? 'white' : 'var(--text-color)'}; cursor: pointer; font-weight: 600;`;
+                        btn2.style.cssText = styleAdminDuelWinnerBtn(is2Winner, !!duel.winnerId && !is2Winner);
                         btn2.onclick = () => setDuelWinner(i, duel.candidate2Id);
                         center.appendChild(btn1);
                         center.appendChild(btn2);
@@ -8220,13 +8619,123 @@
                     center.textContent = 'Choisissez les deux candidats';
                     center.style.color = 'var(--text-secondary)';
                 }
-                card.appendChild(center);
+                topRow.appendChild(center);
                 const delBtn = document.createElement('button');
                 delBtn.type = 'button';
                 delBtn.textContent = 'Supprimer';
                 delBtn.style.cssText = 'padding: 8px 14px; border-radius: 6px; border: 2px solid var(--danger-color); background: transparent; color: var(--danger-color); cursor: pointer; font-weight: 600;';
                 delBtn.onclick = () => removeDuel(i);
-                card.appendChild(delBtn);
+                topRow.appendChild(delBtn);
+                card.appendChild(topRow);
+
+                if (duel.candidate1Id && duel.candidate2Id) {
+                    const mediaRow = document.createElement('div');
+                    mediaRow.style.cssText = 'display: flex; flex-wrap: wrap; gap: 14px; align-items: center;';
+                    const name1 = c1 ? c1.name : duel.candidate1Id;
+                    const name2 = c2 ? c2.name : duel.candidate2Id;
+                    const sqBtnCss = (hasUrl) =>
+                        `width: 36px; height: 36px; padding: 0; border-radius: 6px; border: 2px solid ${hasUrl ? 'var(--success-color)' : 'var(--border-color)'}; background: ${hasUrl ? 'var(--success-color)' : 'var(--input-bg)'}; color: ${hasUrl ? '#fff' : 'var(--text-color)'}; cursor: pointer; font-size: 1.15em; line-height: 1; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;`;
+                    const actionBtnCss = (kind) =>
+                        `width: 28px; height: 28px; padding: 0; border-radius: 6px; border: 2px solid ${kind === 'del' ? 'var(--danger-color)' : 'var(--success-color)'}; background: ${kind === 'del' ? 'var(--danger-color)' : 'var(--success-color)'}; color: #fff; cursor: pointer; font-size: 0.95em; font-weight: 800; line-height: 1; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;`;
+                    const mkFilmControl = (which, name, hasUrl) => {
+                        const key = i + ':' + which;
+                        const open = duelVideoActionOpenKey === key;
+                        const uploading = duelVideoUploadingKey === key;
+                        const group = document.createElement('span');
+                        group.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+                        const label = document.createElement('span');
+                        label.textContent = name;
+                        label.style.cssText = 'color: var(--text-secondary); font-size: 0.9em; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+                        label.title = name;
+
+                        const crossBtn = document.createElement('button');
+                        crossBtn.type = 'button';
+                        crossBtn.textContent = '✕';
+                        crossBtn.title = 'Supprimer la vidéo';
+                        crossBtn.style.cssText = actionBtnCss('del') + (open && hasUrl && !uploading ? '' : 'display:none;');
+                        crossBtn.onclick = (e) => {
+                            e.stopPropagation();
+                            removeDuelCandidateVideo(i, which);
+                        };
+
+                        const filmBtn = document.createElement('button');
+                        filmBtn.type = 'button';
+                        filmBtn.textContent = uploading ? '⏳' : '🎬';
+                        filmBtn.disabled = uploading;
+                        filmBtn.title = uploading
+                            ? 'Téléversement en cours…'
+                            : (hasUrl ? ('Vidéo de ' + name + ' — cliquer pour gérer') : ('Téléverser une vidéo pour ' + name + ' (repli max ' + formatDuelVideoBytes(DUEL_VIDEO_FIRESTORE_MAX_BYTES) + ')'));
+                        filmBtn.style.cssText = sqBtnCss(hasUrl || uploading) + (uploading ? ' opacity: 0.85; cursor: wait;' : '');
+                        filmBtn.onclick = (e) => {
+                            e.stopPropagation();
+                            if (uploading) return;
+                            if (!hasUrl) {
+                                uploadDuelCandidateVideo(i, which);
+                                return;
+                            }
+                            duelVideoActionOpenKey = (duelVideoActionOpenKey === key) ? null : key;
+                            renderDuelsList();
+                        };
+
+                        const tickBtn = document.createElement('button');
+                        tickBtn.type = 'button';
+                        tickBtn.textContent = '✓';
+                        tickBtn.title = 'Remplacer par une nouvelle vidéo';
+                        tickBtn.style.cssText = actionBtnCss('ok') + (open && hasUrl && !uploading ? '' : 'display:none;');
+                        tickBtn.onclick = (e) => {
+                            e.stopPropagation();
+                            uploadDuelCandidateVideo(i, which);
+                        };
+
+                        group.appendChild(label);
+                        group.appendChild(crossBtn);
+                        group.appendChild(filmBtn);
+                        group.appendChild(tickBtn);
+
+                        if (uploading && duelVideoUploadProgress) {
+                            const p = duelVideoUploadProgress;
+                            const pct = p.totalBytes > 0 ? Math.round((p.bytesTransferred / p.totalBytes) * 100) : 0;
+                            const prog = document.createElement('span');
+                            prog.style.cssText = 'color: var(--text-secondary); font-size: 0.82em; white-space: nowrap;';
+                            prog.textContent = (p.mode ? (p.mode + ' · ') : '') +
+                                'Envoyé ' + formatDuelVideoBytes(p.bytesTransferred) +
+                                ' · Reste ' + formatDuelVideoBytes(p.remaining) +
+                                ' · ' + pct + '%' +
+                                ' / ' + formatDuelVideoBytes(p.totalBytes);
+                            group.appendChild(prog);
+                            const cancelBtn = document.createElement('button');
+                            cancelBtn.type = 'button';
+                            cancelBtn.textContent = 'Annuler';
+                            cancelBtn.style.cssText = 'padding: 4px 8px; border-radius: 4px; border: 1px solid var(--danger-color); background: transparent; color: var(--danger-color); cursor: pointer; font-size: 0.8em; font-weight: 600;';
+                            cancelBtn.onclick = (e) => {
+                                e.stopPropagation();
+                                duelVideoUploadingKey = null;
+                                duelVideoUploadInProgress = false;
+                                clearDuelVideoUploadProgress();
+                                renderDuelsList();
+                            };
+                            group.appendChild(cancelBtn);
+                        }
+
+                        return group;
+                    };
+                    mediaRow.appendChild(mkFilmControl(1, name1, !!duel.candidate1VideoUrl));
+                    mediaRow.appendChild(mkFilmControl(2, name2, !!duel.candidate2VideoUrl));
+                    const limitHint = document.createElement('span');
+                    limitHint.style.cssText = 'color: var(--text-secondary); font-size: 0.8em;';
+                    limitHint.textContent = '≤ ' + formatDuelVideoBytes(DUEL_VIDEO_FIRESTORE_MAX_BYTES) + ' → cloud · plus gros → local PC (projecteur)';
+                    mediaRow.appendChild(limitHint);
+                    const launchBtn = document.createElement('button');
+                    launchBtn.type = 'button';
+                    launchBtn.textContent = 'Lancer l\'animation';
+                    const canLaunch = !!duel.winnerId && !!getDuelWinnerVideoUrl(duel);
+                    launchBtn.disabled = !canLaunch;
+                    launchBtn.style.cssText = `padding: 6px 14px; border-radius: 6px; border: none; background: ${canLaunch ? 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)' : 'var(--bg-secondary)'}; color: ${canLaunch ? 'white' : 'var(--text-secondary)'}; cursor: ${canLaunch ? 'pointer' : 'not-allowed'}; font-weight: 600; opacity: ${canLaunch ? '1' : '0.6'};`;
+                    launchBtn.onclick = () => launchDuelWinnerAnimation(i);
+                    mediaRow.appendChild(launchBtn);
+                    card.appendChild(mediaRow);
+                }
+
                 listEl.appendChild(card);
             });
         }
@@ -8249,11 +8758,13 @@
                 return;
             }
             try {
+                recomputeDuelsMajorityValidated();
                 await setDoc(doc(db, "duel_results", roundId), {
                     roundId,
                     duels: duelsList,
                     majorityVoteEnabled: duelsMajorityVoteEnabled === true,
                     majorityValidated: duelsMajorityValidated === true,
+                    autoPlayWinnerAnimation: duelsAutoPlayWinnerAnimation === true,
                     votes: duelsVotes || {},
                     tieBreakers: duelsTieBreakers || {},
                     updatedAt: new Date()
