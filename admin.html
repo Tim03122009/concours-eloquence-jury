@@ -430,7 +430,7 @@
             color: var(--text-color);
             font-size: 0.88rem;
         }
-        .note-types-editor.locked input,
+        .note-types-editor.locked input:not(#malus-auto-apply),
         .note-types-editor.locked select,
         .note-types-editor.locked button.icon-btn {
             pointer-events: none;
@@ -2021,6 +2021,15 @@
                         <p style="margin: 6px 0 0 0; color: var(--text-secondary); font-size: 0.9em;">Dès la sortie du rattrapage du 1er tour, le candidat mystère est placé dans ce tour et y attend.</p>
                     </div>
                     <p id="hide-first-mystery-info" style="display: none; margin: 10px 0 0 28px; font-weight: 600; color: var(--text-color);"></p>
+                </div>
+                <div id="malus-auto-apply-wrap" style="margin-top: 14px; padding: 12px 14px; border: 2px solid var(--border-color); border-radius: 8px; background: var(--input-bg);">
+                    <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; color: var(--text-color);">
+                        <input type="checkbox" id="malus-auto-apply" onchange="toggleMalusAutoApply(this.checked)" style="margin-top: 3px; width: 18px; height: 18px; flex-shrink: 0;">
+                        <span>
+                            <strong>Pré-activer tous les malus</strong><br>
+                            <span style="color: var(--text-secondary); font-size: 0.95em;">Tous les malus de ce tour sont déjà activés : ils comptent dans le score pondéré et dans le classement. Sans cette option, ils restent désactivés tant qu’on ne les active pas un par un dans Activation classements.</span>
+                        </span>
+                    </label>
                 </div>
             </div>
             
@@ -6481,6 +6490,8 @@
                 hideFirstCb.checked = !!(round && round.hideFirstCandidate);
                 hideFirstCb.disabled = locked;
             }
+            const malusAutoCb = document.getElementById('malus-auto-apply');
+            if (malusAutoCb) malusAutoCb.checked = !!(round && round.malusAutoApply);
             updateHideFirstHoldRoundSelect(round);
             updateHideFirstMysteryInfo(round);
             const types = locked ? defaultNoteTypesForRound(round).map((nt, i) => normalizeNoteType(nt, i)) : getNoteTypesForRound(round);
@@ -6675,6 +6686,62 @@
                 console.error(e);
                 round.eliminateIfPresidentAllEL = !enabled;
                 if (cb) cb.checked = !!round.eliminateIfPresidentAllEL;
+                await customAlert('Erreur lors de l\'enregistrement de l\'option : ' + (e.message || e));
+            }
+        };
+
+        /** true : tous les malus du tour sont déjà activés (comptés), au lieu d’être désactivés par défaut. */
+        function malusAutoApplyEnabled(round) {
+            return !!(round && round.malusAutoApply);
+        }
+
+        /**
+         * Liste des candidats dont le malus est coupé dans le classement.
+         * Sans option auto : champ absent = tous désactivés. Tableau vide = tous appliqués.
+         * Avec option auto : tous appliqués.
+         */
+        function resolveMalusDisabledList(storedList, candidateIds, autoApply) {
+            if (autoApply) return [];
+            if (Array.isArray(storedList)) return storedList.filter(Boolean);
+            return (candidateIds || []).filter(Boolean);
+        }
+
+        window.toggleMalusAutoApply = async function(enabled) {
+            const displayRound = notesDisplayRound || activeRoundId || 'round1';
+            const round = ROUNDS.find(r => r.id === displayRound);
+            const cb = document.getElementById('malus-auto-apply');
+            if (!round) {
+                if (cb) cb.checked = false;
+                return;
+            }
+            round.malusAutoApply = !!enabled;
+            try {
+                await saveRounds();
+                const candidatsSnap = await getDoc(doc(db, "candidats", "liste_actuelle"));
+                const allCandidates = candidatsSnap.exists() ? (candidatsSnap.data().candidates || []) : (CANDIDATES || []);
+                const ids = allCandidates.filter(c => (c.tour || '') === displayRound).map(c => c.id).filter(Boolean);
+                let classementId = (round.classementId && String(round.classementId).trim()) ? String(round.classementId).trim() : null;
+                if (!classementId) {
+                    const activationsSnap = await getDoc(doc(db, "config", "activations"));
+                    classementId = (activationsSnap.exists() && activationsSnap.data().classementIdActif)
+                        ? String(activationsSnap.data().classementIdActif).trim()
+                        : ('classement_' + displayRound);
+                }
+                await setDoc(doc(db, "classements", classementId), {
+                    malusDisabled: enabled ? [] : ids,
+                    lastUpdateSource: enabled ? 'admin_malus_auto_apply_on' : 'admin_malus_auto_apply_off',
+                    updatedAt: new Date()
+                }, { merge: true });
+                await updateClassementFromScoresForRound(displayRound);
+                if (typeof renderNotesTable === 'function') await renderNotesTable();
+                const activationTab = document.getElementById('tab-activation-classements');
+                if (activationTab && activationTab.classList.contains('active') && typeof loadActivationClassementsData === 'function') {
+                    await loadActivationClassementsData();
+                }
+            } catch (e) {
+                console.error(e);
+                round.malusAutoApply = !enabled;
+                if (cb) cb.checked = !!round.malusAutoApply;
                 await customAlert('Erreur lors de l\'enregistrement de l\'option : ' + (e.message || e));
             }
         };
@@ -7103,13 +7170,12 @@
                 }
                 const classementSnapForMalus = await getDoc(doc(db, "classements", classementId));
                 const classementDataForMalus = classementSnapForMalus.exists() ? classementSnapForMalus.data() : {};
-                if (Array.isArray(classementDataForMalus.malusDisabled)) {
-                    // [] = aucun candidat désactivé (donc malus actifs pour tous)
-                    classementMalusDisabledSet = new Set(classementDataForMalus.malusDisabled);
-                } else {
-                    // Compat historique: champ absent => malus désactivés pour tous
-                    classementMalusDisabledSet = new Set(CANDIDATES.map(c => c.id).filter(Boolean));
-                }
+                const malusAuto = malusAutoApplyEnabled(currentRound);
+                classementMalusDisabledSet = new Set(resolveMalusDisabledList(
+                    classementDataForMalus.malusDisabled,
+                    CANDIDATES.map(c => c.id),
+                    malusAuto
+                ));
             } catch (e) {
                 console.warn('Impossible de lire malusDisabled pour le tableau Notes:', e);
             }
@@ -7221,7 +7287,8 @@
                 
                 const malusList = Array.isArray(malusByCandidate[candidate.id]) ? malusByCandidate[candidate.id] : [];
                 const totalMalusRaw = malusList.reduce((s, m) => s + (typeof m.points === 'number' ? m.points : parseFloat(m.points) || 0), 0);
-                const totalMalus = classementMalusDisabledSet.has(candidate.id) ? 0 : totalMalusRaw;
+                const malusAutoForScore = malusAutoApplyEnabled(currentRound);
+                const totalMalus = malusAutoForScore ? totalMalusRaw : (classementMalusDisabledSet.has(candidate.id) ? 0 : totalMalusRaw);
                 const scoreAfterMalus = (totalScore !== null && totalScore !== undefined) ? Math.max(0, totalScore - totalMalus) : null;
                 const scoreBaseAfterMalus = (totalScoreBase > 0) ? Math.max(0, totalScoreBase - totalMalus) : null;
                 
@@ -7310,7 +7377,9 @@
                 ? 'Score<br><small>(tour précédent)</small>'
                 : isGrandeFinale
                 ? 'Votes'
-                : 'Score<br><small>(pondéré)</small>';
+                : (malusAutoApplyEnabled(currentRound)
+                    ? 'Score<br><small>(pondéré, malus inclus)</small>'
+                    : 'Score<br><small>(pondéré)</small>');
             const listeCriteres = isPetiteFinale ? getListeCriteresPetiteFinale() : [];
             const critereColHeader = isPetiteFinale && listeCriteres.length > 0 ? '<th style="min-width: 140px; text-align: center;">Critère x3</th>' : '';
             
@@ -7665,11 +7734,11 @@
                     console.log('[CLASSEMENT] updateClassementFromScoresForRound: doc classement code !== roundId, return');
                     return;
                 }
-                let malusDisabledList = Array.isArray(currentData.malusDisabled) ? [...currentData.malusDisabled] : null;
-                if (!Array.isArray(malusDisabledList)) {
-                    // Comportement historique: sans config explicite, les malus sont désactivés pour tous.
-                    malusDisabledList = roundCandidates.map(c => c.id).filter(Boolean);
-                }
+                let malusDisabledList = resolveMalusDisabledList(
+                    currentData.malusDisabled,
+                    roundCandidates.map(c => c.id),
+                    malusAutoApplyEnabled(round)
+                );
                 const malusDisabledSet = new Set(malusDisabledList);
                 const withScore = roundCandidates.map(c => {
                     const base = totalBaseByCandidate[c.id] || 0;
@@ -7724,15 +7793,21 @@
                     const base = e.score_base != null ? (typeof e.score_base === 'number' ? e.score_base : parseFloat(e.score_base) || 0) : 0;
                     const applied = e.score_appliqué != null ? (typeof e.score_appliqué === 'number' ? e.score_appliqué : parseFloat(e.score_appliqué) || 0) : 0;
                     const newEntry = newByCid[e.candidateId];
+                    const newBase = newEntry && newEntry.score_base != null ? (typeof newEntry.score_base === 'number' ? newEntry.score_base : parseFloat(newEntry.score_base) || 0) : 0;
                     const newApplied = newEntry ? (newEntry.score_appliqué != null ? newEntry.score_appliqué : 0) : 0;
-                    return applied > base && newApplied < applied;
+                    const oldBonus = Math.round((applied - base) * 100) / 100;
+                    const newBonus = Math.round((newApplied - newBase) * 100) / 100;
+                    return oldBonus > 0 && newBonus < oldBonus - 0.001;
                 });
                 const losingCandidates = currentEntries.filter(e => {
                     const base = e.score_base != null ? (typeof e.score_base === 'number' ? e.score_base : parseFloat(e.score_base) || 0) : 0;
                     const applied = e.score_appliqué != null ? (typeof e.score_appliqué === 'number' ? e.score_appliqué : parseFloat(e.score_appliqué) || 0) : 0;
                     const newEntry = newByCid[e.candidateId];
+                    const newBase = newEntry && newEntry.score_base != null ? (typeof newEntry.score_base === 'number' ? newEntry.score_base : parseFloat(newEntry.score_base) || 0) : 0;
                     const newApplied = newEntry ? (newEntry.score_appliqué != null ? newEntry.score_appliqué : 0) : 0;
-                    return applied > base && newApplied < applied;
+                    const oldBonus = Math.round((applied - base) * 100) / 100;
+                    const newBonus = Math.round((newApplied - newBase) * 100) / 100;
+                    return oldBonus > 0 && newBonus < oldBonus - 0.001;
                 });
                 if (wouldLosePoints) {
                     console.log('[CLASSEMENT] updateClassementFromScoresForRound: SKIP ÉCRITURE (wouldLosePoints) candidats qui perdraient des points:', losingCandidates.map(e => e.candidateId).join(', '));
@@ -7745,6 +7820,7 @@
                     code: roundId,
                     entries,
                     duelBonusEnabled,
+                    malusDisabled: malusDisabledList,
                     readOnly: true,
                     lastUpdateSource: 'admin_sync_from_scores_listener',
                     updatedAt: new Date()
@@ -7791,10 +7867,11 @@
                 if (roundCandidates.length === 0) roundCandidates = allCandidates;
                 const classementSnapForMalus = await getDoc(doc(db, "classements", classementId));
                 const classementDataForMalus = classementSnapForMalus.exists() ? classementSnapForMalus.data() : {};
-                let malusDisabledList = Array.isArray(classementDataForMalus.malusDisabled) ? [...classementDataForMalus.malusDisabled] : null;
-                if (!Array.isArray(malusDisabledList)) {
-                    malusDisabledList = roundCandidates.map(c => c.id).filter(Boolean);
-                }
+                let malusDisabledList = resolveMalusDisabledList(
+                    classementDataForMalus.malusDisabled,
+                    roundCandidates.map(c => c.id),
+                    malusAutoApplyEnabled(round)
+                );
                 const malusDisabledSet = new Set(malusDisabledList);
                 const withScore = roundCandidates.map(c => {
                     const base = totalBaseByCandidate[c.id] || 0;
@@ -7830,6 +7907,7 @@
                     code: roundId,
                     entries,
                     duelBonusEnabled,
+                    malusDisabled: malusDisabledList,
                     lastUpdateSource: 'admin_refresh_classement_fully',
                     updatedAt: new Date()
                 }, { merge: true });
@@ -8961,8 +9039,11 @@
                 if (loadingEl) loadingEl.style.display = 'none';
                 if (emptyEl) emptyEl.style.display = 'none';
                 if (containerEl) containerEl.style.display = 'block';
-                // Par défaut (pas encore de champ malusDisabled) : tous les candidats sont marqués comme "malus désactivés" (bouton rouge)
-                if (!Array.isArray(malusDisabled)) {
+                const malusAutoApply = malusAutoApplyEnabled(round);
+                // Sans option auto et sans champ : tous les candidats ont les malus désactivés.
+                if (malusAutoApply) {
+                    malusDisabled = [];
+                } else if (!Array.isArray(malusDisabled)) {
                     malusDisabled = grid.map(row => row.candidateId).filter(Boolean);
                 }
                 renderActivationClassementsGrid(
@@ -8975,7 +9056,8 @@
                     duelBonusEnabled,
                     malusDisabled,
                     isPetiteFinaleRound,
-                    petiteFinaleX3Enabled
+                    petiteFinaleX3Enabled,
+                    malusAutoApply
                 );
 
                 let firstJury = true, firstClassement = true, firstActivations = true, firstDuels = true;
@@ -9003,10 +9085,11 @@
             }
         };
 
-        function renderActivationClassementsGrid(grid, juriesOnRound, classementId, roundId, activatedList, duelWinnerIds, duelBonusEnabled, malusDisabled, isPetiteFinaleRound, petiteFinaleX3Enabled) {
+        function renderActivationClassementsGrid(grid, juriesOnRound, classementId, roundId, activatedList, duelWinnerIds, duelBonusEnabled, malusDisabled, isPetiteFinaleRound, petiteFinaleX3Enabled, malusAutoApply) {
             duelWinnerIds = duelWinnerIds || [];
             duelBonusEnabled = duelBonusEnabled || [];
             malusDisabled = Array.isArray(malusDisabled) ? malusDisabled : [];
+            malusAutoApply = !!malusAutoApply;
             const thead = document.getElementById('activation-classements-thead');
             const tbody = document.getElementById('activation-classements-tbody');
             if (!thead || !tbody) return;
@@ -9055,13 +9138,15 @@
                 tdCand.style.padding = '10px';
                 const nameText = document.createTextNode((row.name || row.candidateId) + ' (' + row.candidateId + ') ');
                 tdCand.appendChild(nameText);
-                const malusOff = malusDisabled.includes(row.candidateId);
+                const malusOff = !malusAutoApply && malusDisabled.includes(row.candidateId);
                 const malusBtn = document.createElement('button');
                 malusBtn.type = 'button';
                 malusBtn.textContent = '❌';
-                malusBtn.title = malusOff
-                    ? 'Malus désactivés pour ce candidat dans le classement (cliquer pour réactiver les malus)'
-                    : 'Malus activés pour ce candidat dans le classement (cliquer pour désactiver les malus)';
+                malusBtn.title = malusAutoApply
+                    ? 'Malus déjà activés pour tout le tour (option de l’onglet Notes)'
+                    : (malusOff
+                        ? 'Malus désactivés pour ce candidat dans le classement (cliquer pour réactiver les malus)'
+                        : 'Malus activés pour ce candidat dans le classement (cliquer pour désactiver les malus)');
                 malusBtn.style.marginLeft = '4px';
                 malusBtn.style.padding = '2px 6px';
                 malusBtn.style.fontSize = '1.0em';
@@ -9077,7 +9162,13 @@
                     malusBtn.style.background = 'linear-gradient(135deg, #c8e6c9 0%, #81c784 100%)';
                     malusBtn.style.color = '#1b5e20';
                 }
-                malusBtn.onclick = () => toggleMalusForCandidate(classementId, roundId, row.candidateId);
+                malusBtn.onclick = () => {
+                    if (malusAutoApply) {
+                        customAlert('Les malus de ce tour sont déjà tous activés depuis l’onglet Notes. Décochez « Pré-activer tous les malus » pour revenir au mode un par un.');
+                        return;
+                    }
+                    toggleMalusForCandidate(classementId, roundId, row.candidateId);
+                };
                 tdCand.appendChild(malusBtn);
                 const isDuelWinner = duelWinnerIds.includes(row.candidateId);
                 const bonusEnabled = duelBonusEnabled.includes(row.candidateId);
@@ -9188,6 +9279,11 @@
 
         window.toggleMalusForCandidate = async function(classementId, roundId, candidateId) {
             try {
+                const round = (ROUNDS || []).find(r => r.id === roundId);
+                if (malusAutoApplyEnabled(round)) {
+                    await customAlert('Les malus de ce tour sont déjà tous activés depuis l’onglet Notes. Décochez « Pré-activer tous les malus » pour revenir au mode un par un.');
+                    return;
+                }
                 const snap = await getDoc(doc(db, "classements", classementId));
                 if (!snap.exists()) {
                     await customAlert('Classement introuvable.');
@@ -9196,8 +9292,8 @@
                 const data = snap.data();
                 // Liste persistée des candidats avec malus désactivés
                 let list = Array.isArray(data.malusDisabled) ? [...data.malusDisabled] : null;
-                // Si aucune config encore stockée, on part de "tous désactivés" (comme l’affichage par défaut)
-                if (!list || list.length === 0) {
+                // Champ absent : tous désactivés. Tableau vide : tous déjà appliqués.
+                if (!Array.isArray(list)) {
                     const rawEntries = Array.isArray(data.entries)
                         ? data.entries
                         : (data.entries && typeof data.entries === 'object'

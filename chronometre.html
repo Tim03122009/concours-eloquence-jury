@@ -321,6 +321,12 @@
             font-size: clamp(0.66rem, 1.5vh, 0.82rem);
         }
 
+        /* Temps figé enregistré : fin contour jaune clair, tant que rien n’a changé */
+        .remote-btn.save.is-recorded {
+            border-color: #ffe7a3;
+            box-shadow: 0 0 0 1px rgba(255, 231, 163, 0.95);
+        }
+
         .remote-btn.preset {
             position: relative;
             display: block;
@@ -968,7 +974,7 @@
                     <div class="settings-field settings-sub" id="bell-field">
                         <label class="settings-check">
                             <input type="checkbox" id="target-bell">
-                            <span>Clochette à l’entrée et à la sortie de la période</span>
+                            <span>Clochette 1 s avant le début de la période, et à la sortie</span>
                         </label>
                     </div>
 
@@ -1117,6 +1123,7 @@ const btnLap = document.getElementById('btn-lap');
 const btnStart = document.getElementById('btn-start');
 const remoteLap = document.getElementById('remote-lap');
 const remoteStart = document.getElementById('remote-start');
+const remoteSaveBtn = document.getElementById('remote-save');
 const viewsRoot = document.getElementById('views');
 const syncPill = document.getElementById('sync-pill');
 const syncLabel = document.getElementById('sync-label');
@@ -1143,7 +1150,10 @@ let targetEnabled = false;
 let targetMs = 5 * 60 * 1000;
 let toleranceSec = 5;
 let bellEnabled = false;
-let wasInTargetZone = false;
+/** Dernier temps vu par la clochette, et sonneries déjà armées / lancées. */
+let lastBellMs = 0;
+let bellArmed = { beforeStart: false, atExit: false };
+let bellScheduled = { beforeStart: false, atExit: false };
 
 /** Deux presets d’épreuves — chacun conserve ses propres paramètres */
 const DEFAULT_PRESETS = [
@@ -1154,9 +1164,51 @@ const PRESET_CYCLE = ['p1', 'p2'];
 let presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
 let activePresetId = 'p1';
 let settingsEditPresetId = 'p1';
+/** Dernier temps enregistré encore « propre » (aucun changement de temps ni de preset). */
+let recordedMark = null;
 
-const bellAudio = new Audio(encodeURI('son clochette.mp3'));
+/** v = date du fichier, pour ne pas rejouer l’ancien MP3 mis en cache. */
+const BELL_URL = encodeURI('son clochette.mp3') + '?v=20261210175736';
+const BELL_LEAD_MS = 1000;
+const bellAudio = new Audio(BELL_URL);
 bellAudio.preload = 'auto';
+let bellCtx = null;
+let bellBuffer = null;
+let bellNodes = [];
+
+function ensureBellContext() {
+    if (!bellCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        bellCtx = new AC();
+    }
+    if (bellCtx.state === 'suspended') bellCtx.resume().catch(() => {});
+    return bellCtx;
+}
+
+function bellLatencySec() {
+    if (!bellCtx) return 0.12;
+    const base = Number(bellCtx.baseLatency) || 0;
+    const output = Number(bellCtx.outputLatency) || 0;
+    // Marge au-dessus de la latence annoncée : le démarrage réel arrive souvent plus tard.
+    return Math.min(0.35, Math.max(0.08, base + output + 0.06));
+}
+
+async function loadBellBuffer() {
+    try {
+        const res = await fetch(BELL_URL, { cache: 'reload' });
+        if (!res.ok) return;
+        const raw = await res.arrayBuffer();
+        const ctx = ensureBellContext();
+        if (!ctx) return;
+        bellBuffer = await ctx.decodeAudioData(raw.slice(0));
+    } catch (e) {
+        console.warn('Chargement clochette', e);
+    }
+}
+loadBellBuffer();
+document.addEventListener('pointerdown', () => { ensureBellContext(); }, { passive: true });
+document.addEventListener('keydown', () => { ensureBellContext(); });
 
 const TITLES = ['Chronomètre', 'Chronomètre', 'Enregistrements', 'Télécommande'];
 const TITLES_BY_VIEW = { 0: 'Chronomètre', 1: 'Chronomètre', 2: 'Enregistrements', 3: 'Télécommande', 4: 'Classement' };
@@ -1317,6 +1369,18 @@ function updatePauseTimeColors(ms) {
     setTimeZoneClass(remoteTimeEl, value);
 }
 
+function updateRecordedSaveButton(ms) {
+    const elapsedMs = Math.round(ms != null ? ms : nowElapsed());
+    const presetId = activePresetId === 'p2' ? 'p2' : 'p1';
+    if (!applyingRemote && recordedMark && (recordedMark.presetId !== presetId || recordedMark.ms !== elapsedMs)) {
+        recordedMark = null;
+    }
+    const recorded = !!(recordedMark && recordedMark.presetId === presetId && recordedMark.ms === elapsedMs);
+    if (!remoteSaveBtn) return;
+    remoteSaveBtn.classList.toggle('is-recorded', recorded);
+    remoteSaveBtn.title = recorded ? 'Ce temps est enregistré' : 'Enregistrer le temps affiché';
+}
+
 function updateDisplay(ms, { checkBell = false } = {}) {
     const text = formatTime(ms);
     digitalEl.textContent = text;
@@ -1326,6 +1390,7 @@ function updateDisplay(ms, { checkBell = false } = {}) {
     if (checkBell) checkTargetZone(ms);
     else syncTargetZoneState(ms);
     updatePauseTimeColors(ms);
+    updateRecordedSaveButton(ms);
 }
 
 function getTargetZoneBounds() {
@@ -1343,8 +1408,45 @@ function isInTargetZone(ms) {
     return ms >= bounds.start && ms <= bounds.end;
 }
 
-function playBell() {
+function stopScheduledBells() {
+    bellNodes.forEach((node) => {
+        try { node.stop(); } catch (_) { /* déjà terminé */ }
+    });
+    bellNodes = [];
+    bellScheduled.beforeStart = false;
+    bellScheduled.atExit = false;
+}
+
+function playBellAt(when) {
     if (!bellEnabled || !targetEnabled) return;
+    const ctx = ensureBellContext();
+    if (ctx && bellBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = bellBuffer;
+        src.connect(ctx.destination);
+        const fire = () => {
+            const startAt = Math.max(ctx.currentTime, when);
+            try {
+                src.start(startAt);
+                bellNodes.push(src);
+                src.onended = () => {
+                    bellNodes = bellNodes.filter((n) => n !== src);
+                };
+            } catch (_) {
+                try {
+                    bellAudio.currentTime = 0;
+                    const p = bellAudio.play();
+                    if (p && typeof p.catch === 'function') p.catch(() => {});
+                } catch (__) { /* ignore */ }
+            }
+        };
+        if (ctx.state === 'suspended') {
+            ctx.resume().then(fire).catch(() => {});
+            return;
+        }
+        fire();
+        return;
+    }
     try {
         bellAudio.currentTime = 0;
         const p = bellAudio.play();
@@ -1352,26 +1454,84 @@ function playBell() {
     } catch (_) { /* ignore autoplay errors */ }
 }
 
-/** Met à jour l'état de zone sans sonner (réglages manuels / sync). */
-function syncTargetZoneState(ms) {
-    if (!targetEnabled) {
-        wasInTargetZone = false;
+/** Instants où la clochette doit être entendue : 1 s avant l’entrée, puis à la sortie. */
+function getBellCues() {
+    const bounds = getTargetZoneBounds();
+    if (!bounds) return null;
+    return {
+        beforeStart: bounds.start - BELL_LEAD_MS,
+        atExit: bounds.end
+    };
+}
+
+function armBellCues(ms) {
+    const cues = getBellCues();
+    stopScheduledBells();
+    if (!cues) {
+        bellArmed.beforeStart = false;
+        bellArmed.atExit = false;
         return;
     }
-    wasInTargetZone = isInTargetZone(ms);
+    bellArmed.beforeStart = ms < cues.beforeStart;
+    bellArmed.atExit = ms < cues.atExit;
+}
+
+/** Met à jour l'état sans sonner (réglages manuels / sync / ±1 s). */
+function syncTargetZoneState(ms) {
+    lastBellMs = ms;
+    if (!targetEnabled) {
+        bellArmed.beforeStart = false;
+        bellArmed.atExit = false;
+        stopScheduledBells();
+        return;
+    }
+    armBellCues(ms);
+}
+
+/**
+ * Programme la clochette pour qu’elle soit entendue à `cueMs`,
+ * en avançant le déclenchement de la latence de sortie audio.
+ */
+function scheduleBellCue(key, cueMs, ms) {
+    if (!bellArmed[key] || bellScheduled[key]) return;
+    const remaining = cueMs - ms;
+    if (remaining > 400) return;
+    if (remaining < -200) {
+        bellArmed[key] = false;
+        return;
+    }
+    bellArmed[key] = false;
+    bellScheduled[key] = true;
+    const ctx = ensureBellContext();
+    const latency = bellLatencySec();
+    const when = ctx
+        ? ctx.currentTime + (remaining / 1000) - latency
+        : 0;
+    playBellAt(when);
 }
 
 /** Clochette uniquement quand le temps défile naturellement (tick). */
 function checkTargetZone(ms) {
-    if (!targetEnabled) {
-        wasInTargetZone = false;
+    const prev = lastBellMs;
+    lastBellMs = ms;
+    if (!targetEnabled || !bellEnabled) {
+        if (!targetEnabled) {
+            bellArmed.beforeStart = false;
+            bellArmed.atExit = false;
+            stopScheduledBells();
+        }
         return;
     }
-    const inZone = isInTargetZone(ms);
-    if (inZone !== wasInTargetZone) {
-        if (bellEnabled) playBell();
-        wasInTargetZone = inZone;
+    const cues = getBellCues();
+    if (!cues) return;
+    const delta = ms - prev;
+    // Un long trou (onglet en arrière-plan) ne doit pas déclencher une clochette en retard.
+    if (!(delta > 0) || delta > 1200) {
+        armBellCues(ms);
+        return;
     }
+    scheduleBellCue('beforeStart', cues.beforeStart, ms);
+    scheduleBellCue('atExit', cues.atExit, ms);
 }
 
 function syncSettingsFormEnabled() {
@@ -1437,7 +1597,7 @@ function formatPresetHint(preset) {
 function clearActiveTarget() {
     targetEnabled = false;
     bellEnabled = false;
-    wasInTargetZone = false;
+    syncTargetZoneState(nowElapsed());
 }
 
 function writeActiveFromPreset(preset) {
@@ -1449,7 +1609,7 @@ function writeActiveFromPreset(preset) {
     targetMs = Math.max(0, Number(preset.targetMs) || 0);
     toleranceSec = Math.max(0, Number(preset.toleranceSec) || 0);
     bellEnabled = !!preset.bellEnabled && targetEnabled;
-    wasInTargetZone = isInTargetZone(nowElapsed());
+    syncTargetZoneState(nowElapsed());
 }
 
 function applyActivePresetParams() {
@@ -1524,6 +1684,10 @@ function closeSettings() {
 }
 
 function saveSettingsFromForm() {
+    const activeBefore = getPreset(activePresetId);
+    const activeBeforeKey = activeBefore
+        ? [!!activeBefore.targetEnabled, activeBefore.targetMs, activeBefore.toleranceSec, !!activeBefore.bellEnabled].join(':')
+        : '';
     // Sauvegarder d’abord le formulaire courant dans le preset édité
     const edited = readSettingsFormIntoPreset(settingsEditPresetId);
     presets = presets.map((p) => (p.id === edited.id ? edited : p));
@@ -1538,6 +1702,12 @@ function saveSettingsFromForm() {
     updatePresetButtons();
     closeSettings();
     updatePauseTimeColors();
+    const activeAfter = getPreset(activePresetId);
+    const activeAfterKey = activeAfter
+        ? [!!activeAfter.targetEnabled, activeAfter.targetMs, activeAfter.toleranceSec, !!activeAfter.bellEnabled].join(':')
+        : '';
+    if (activeBeforeKey !== activeAfterKey) recordedMark = null;
+    updateRecordedSaveButton();
     pushState({
         presets,
         activePresetId,
@@ -1549,10 +1719,13 @@ function saveSettingsFromForm() {
 }
 
 function setActivePreset(id) {
-    activePresetId = id === 'p2' ? 'p2' : 'p1';
+    const nextId = id === 'p2' ? 'p2' : 'p1';
+    if (nextId !== activePresetId) recordedMark = null;
+    activePresetId = nextId;
     applyActivePresetParams();
     updatePresetButtons();
     updatePauseTimeColors();
+    updateRecordedSaveButton();
     pushState({
         presets,
         activePresetId,
@@ -1790,6 +1963,7 @@ function snapshotState(extra = {}) {
         bellEnabled,
         presets,
         activePresetId,
+        recordedMark: recordedMark ? { ms: recordedMark.ms, presetId: recordedMark.presetId } : null,
         clientId: CLIENT_ID,
         rev: Date.now(),
         ...extra
@@ -2131,13 +2305,21 @@ function applyRemoteState(data, { fromDirect = false } = {}) {
     } else if (hadPresets && typeof data.targetEnabled !== 'boolean') {
         applyActivePresetParams();
     }
-    wasInTargetZone = isInTargetZone(nowElapsed());
+    syncTargetZoneState(nowElapsed());
     updatePresetButtons();
     if (prevTarget !== targetEnabled + ':' + targetMs + ':' + toleranceSec + ':' + activePresetId) {
         updatePauseTimeColors();
     }
 
+    if (Object.prototype.hasOwnProperty.call(data, 'recordedMark')) {
+        const mark = data.recordedMark;
+        recordedMark = (mark && typeof mark.ms === 'number' && isFinite(mark.ms))
+            ? { ms: Math.round(mark.ms), presetId: mark.presetId === 'p2' ? 'p2' : 'p1' }
+            : null;
+    }
+
     applyingRemote = false;
+    updateRecordedSaveButton(nowElapsed());
     setSyncStatus(true, fromDirect ? 'Lien direct' : 'Synchronisé');
 }
 
@@ -2157,6 +2339,8 @@ function saveCurrentChrono() {
         presetId: activePresetId
     };
     saved = [...saved, entry];
+    recordedMark = { ms, presetId: activePresetId === 'p2' ? 'p2' : 'p1' };
+    updateRecordedSaveButton(ms);
     renderSaved();
     pushState();
 }
@@ -2176,6 +2360,7 @@ function clearSaved() {
 }
 
 function toggleRun() {
+    recordedMark = null;
     if (running) {
         armClock(false, nowElapsed());
         pushState();
@@ -2201,10 +2386,11 @@ function lapOrReset() {
         renderLaps();
         pushState();
     } else if (elapsed > 0 || laps.length > 0) {
+        recordedMark = null;
         armClock(false, 0);
         laps = [];
         lastLapElapsed = 0;
-        wasInTargetZone = false;
+        syncTargetZoneState(0);
         renderLaps();
         pushState();
     }
@@ -2348,6 +2534,7 @@ if (isController) {
 
 applyActivePresetParams();
 updatePresetButtons();
+updateRecordedSaveButton();
 syncButtons();
 renderSaved();
 fillSettingsForm();

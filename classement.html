@@ -739,7 +739,17 @@
                     classementMalusByCandidate = malusMap;
                     const malusDisabledArrRaw = Array.isArray(data.malusDisabled) ? data.malusDisabled : null;
                     const entries = ensureArray(data.entries || []);
-                    if (Array.isArray(malusDisabledArrRaw)) {
+                    let malusAutoApply = false;
+                    if (roundId) {
+                        try {
+                            const roundsSnap = await getDoc(doc(db, "config", "rounds"));
+                            const round = roundsSnap.exists() ? (roundsSnap.data().rounds || []).find(r => r.id === roundId) : null;
+                            malusAutoApply = !!(round && round.malusAutoApply);
+                        } catch (_) {}
+                    }
+                    if (malusAutoApply) {
+                        classementMalusDisabled = new Set();
+                    } else if (Array.isArray(malusDisabledArrRaw)) {
                         classementMalusDisabled = new Set(malusDisabledArrRaw);
                     } else {
                         const allIds = entries.map(e => e.candidateId).filter(Boolean);

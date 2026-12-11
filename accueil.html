@@ -679,8 +679,11 @@
                 const classementRef = doc(db, 'classements', classementId);
                 const classementSnap = await getDoc(classementRef);
                 const currentData = classementSnap.exists() ? classementSnap.data() : {};
+                const malusAutoApply = !!(round && round.malusAutoApply);
                 let malusDisabledList = Array.isArray(currentData.malusDisabled) ? [...currentData.malusDisabled] : null;
-                if (!malusDisabledList || malusDisabledList.length === 0) {
+                if (malusAutoApply) {
+                    malusDisabledList = [];
+                } else if (!Array.isArray(malusDisabledList)) {
                     malusDisabledList = roundCandidates.map(c => c.id).filter(Boolean);
                 }
                 const malusDisabledSet = new Set(malusDisabledList);
@@ -720,6 +723,7 @@
                     code: roundId,
                     entries,
                     duelBonusEnabled,
+                    malusDisabled: malusDisabledList,
                     lastUpdateSource: 'accueil_page_update',
                     updatedAt: new Date()
                 }, { merge: true });
