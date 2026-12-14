@@ -751,6 +751,32 @@
             color: var(--text-color);
         }
 
+        .accueil-field-head-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .accueil-field-head-row input[type="checkbox"] {
+            width: 16px;
+            height: 16px;
+            margin: 0;
+            flex-shrink: 0;
+            cursor: pointer;
+        }
+
+        .candidate-table th.field-off,
+        .candidate-table td.field-off {
+            background: rgba(120, 120, 120, 0.18);
+            color: var(--text-secondary);
+        }
+
+        .candidate-table td.field-off input,
+        .candidate-table td.field-off select {
+            opacity: 0.55;
+            pointer-events: none;
+        }
+
         .candidate-table input {
             width: 100%;
             padding: 8px;
@@ -1703,7 +1729,18 @@
                 <button onclick="importCandidates()" class="action-button" style="background: linear-gradient(135deg, #007bff 0%, #0056b3 100%); color:white;">Ajouter les nouveaux candidats</button>
     </div>
 
+            <div class="candidate-zone" style="background: var(--primary-light, #e3f2fd); border: 2px solid var(--primary-color, #2196f3); padding: 20px; border-radius: 8px; margin: 16px 0 20px;">
+                <h3 style="color: var(--primary-color, #1565c0); margin-top: 0;">Code d’accueil</h3>
+                <p style="color: var(--text-color); font-size: 0.9em; margin: 5px 0;">Ce code à 4 chiffres permet d’enregistrer un candidat sur la page d’accueil quand un renseignement demandé n’est pas rempli.</p>
+                <div style="display: flex; gap: 10px; align-items: center; margin-top: 10px;">
+                    <input type="text" id="accueil-bypass-code" inputmode="numeric" maxlength="4" placeholder="2026" style="flex: 1; max-width: 180px; padding: 10px; border: 2px solid var(--primary-color, #2196f3); border-radius: 6px; background: var(--input-bg); color: var(--text-color); font-size: 1em; letter-spacing: 0.2em;">
+                    <button type="button" onclick="saveAccueilBypassCode()" class="action-button" style="background: linear-gradient(135deg, #2196f3 0%, #1565c0 100%); color: white;">💾 Enregistrer</button>
+                </div>
+                <p style="color: var(--text-secondary); font-size: 0.85em; margin-top: 8px;">💡 Astuce : Communiquez ce code aux personnes qui accueillent les candidats.</p>
+            </div>
+
             <h3 style="color: var(--text-color);">Liste des candidats</h3>
+            <p style="color: var(--text-secondary); font-size: 0.9em; margin: 4px 0 10px;">Une case cochée active le paramètre. Décochée, la colonne se grise et le champ disparaît sur la page d’accueil.</p>
             <button onclick="addCandidate()" class="action-button" style="background: linear-gradient(135deg, #28a745 0%, #1e7e34 100%); color:white;">+ Ajouter un candidat</button>
             
             <table class="candidate-table" id="candidate-table">
@@ -1711,10 +1748,10 @@
                     <tr>
                         <th style="width: 70px;">ID</th>
                         <th>Nom du candidat</th>
-                        <th style="width: 180px;">Email</th>
-                        <th style="width: 120px;">Téléphone</th>
-                        <th style="width: 120px;">Niveau</th>
-                        <th style="width: 150px;">Établissement</th>
+                        <th class="accueil-field-head" data-accueil-field="email" style="width: 180px;"><span class="accueil-field-head-row"><input type="checkbox" id="disable-accueil-email" title="Activer l’email" checked onchange="setAccueilFieldDisabled('email', !this.checked)">Email</span></th>
+                        <th class="accueil-field-head" data-accueil-field="phone" style="width: 140px;"><span class="accueil-field-head-row"><input type="checkbox" id="disable-accueil-phone" title="Activer le téléphone" checked onchange="setAccueilFieldDisabled('phone', !this.checked)">Téléphone</span></th>
+                        <th class="accueil-field-head" data-accueil-field="schoolLevel" style="width: 130px;"><span class="accueil-field-head-row"><input type="checkbox" id="disable-accueil-schoolLevel" title="Activer le niveau" checked onchange="setAccueilFieldDisabled('schoolLevel', !this.checked)">Niveau</span></th>
+                        <th class="accueil-field-head" data-accueil-field="establishment" style="width: 170px;"><span class="accueil-field-head-row"><input type="checkbox" id="disable-accueil-establishment" title="Activer l’établissement" checked onchange="setAccueilFieldDisabled('establishment', !this.checked)">Établissement</span></th>
                         <th style="width: 100px;">Ponctualité</th>
                         <th style="width: 80px;">Actions</th>
                     </tr>
@@ -2402,6 +2439,7 @@
     <script src="https://cdn.jsdelivr.net/gh/davidshimjs/qrcodejs@gh-pages/qrcode.min.js"></script>
     <script type="module">
         import { db, storage } from './firebase-init.js';
+        import { isValidEmail, isValidFrenchPhone, formatFrenchPhone } from './field-validation.js';
         import { collection, getDocs, deleteDoc, doc, setDoc, getDoc, addDoc, query, where, writeBatch, onSnapshot, serverTimestamp, updateDoc, deleteField } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js";
         import { ref as storageRef, uploadBytesResumable, getDownloadURL } from "https://www.gstatic.com/firebasejs/10.1.0/firebase-storage.js";
         import {
@@ -3843,20 +3881,34 @@
             }
         };
 
-        window.updateCandidateEmail = (candidateId, newEmail) => {
+        window.updateCandidateEmail = async (candidateId, newEmail) => {
             const candidate = CANDIDATES.find(c => c.id === candidateId);
-            if (candidate) {
-                candidate.email = (newEmail || '').trim();
-                saveCandidates();
+            if (!candidate) return;
+            const email = (newEmail || '').trim();
+            if (email && !isValidEmail(email)) {
+                const input = document.getElementById(`candidate-email-${candidateId}`);
+                if (input) input.value = candidate.email || '';
+                await customAlert('Adresse mail invalide.\n\nExemple : prenom.nom@ecole.fr');
+                return;
             }
+            candidate.email = email;
+            saveCandidates();
         };
 
-        window.updateCandidatePhone = (candidateId, newPhone) => {
+        window.updateCandidatePhone = async (candidateId, newPhone) => {
             const candidate = CANDIDATES.find(c => c.id === candidateId);
-            if (candidate) {
-                candidate.phone = (newPhone || '').trim();
-                saveCandidates();
+            if (!candidate) return;
+            const phone = (newPhone || '').trim();
+            const input = document.getElementById(`candidate-phone-${candidateId}`);
+            if (phone && !isValidFrenchPhone(phone)) {
+                if (input) input.value = candidate.phone || '';
+                await customAlert('Numéro de téléphone invalide.\n\nIndiquez un numéro français, par exemple 06 12 34 56 78 ou +33 6 12 34 56 78.');
+                return;
             }
+            const formatted = phone ? formatFrenchPhone(phone) : '';
+            candidate.phone = formatted;
+            if (input) input.value = formatted;
+            saveCandidates();
         };
 
         window.updateCandidateSchoolLevel = (candidateId, value) => {
@@ -3908,6 +3960,83 @@
             renderCandidateTable();
         }
 
+        const ACCUEIL_FIELD_KEYS = ['email', 'phone', 'schoolLevel', 'establishment'];
+        let accueilFieldDisabled = { email: false, phone: false, schoolLevel: false, establishment: false };
+        let accueilBypassCode = '2026';
+
+        function accueilFieldCellClass(key) {
+            return accueilFieldDisabled[key] ? 'field-off' : '';
+        }
+
+        function applyAccueilFieldHeaders() {
+            ACCUEIL_FIELD_KEYS.forEach(key => {
+                const th = document.querySelector(`th[data-accueil-field="${key}"]`);
+                const box = document.getElementById(`disable-accueil-${key}`);
+                const off = !!accueilFieldDisabled[key];
+                if (th) th.classList.toggle('field-off', off);
+                if (box) box.checked = !off;
+            });
+            const codeInput = document.getElementById('accueil-bypass-code');
+            if (codeInput && document.activeElement !== codeInput) codeInput.value = accueilBypassCode;
+        }
+
+        async function loadAccueilSettings() {
+            try {
+                const snap = await getDoc(doc(db, 'config', 'accueilSettings'));
+                if (snap.exists()) {
+                    const data = snap.data() || {};
+                    const disabled = data.disabled || {};
+                    ACCUEIL_FIELD_KEYS.forEach(key => {
+                        accueilFieldDisabled[key] = !!disabled[key];
+                    });
+                    const code = String(data.bypassCode || '').trim();
+                    if (/^\d{4}$/.test(code)) accueilBypassCode = code;
+                }
+            } catch (e) {
+                console.log('Réglages accueil non chargés', e);
+            }
+            applyAccueilFieldHeaders();
+            if (typeof renderCandidateTable === 'function') renderCandidateTable();
+        }
+
+        async function persistAccueilSettings() {
+            await setDoc(doc(db, 'config', 'accueilSettings'), {
+                disabled: { ...accueilFieldDisabled },
+                bypassCode: accueilBypassCode,
+                updatedAt: new Date()
+            }, { merge: true });
+        }
+
+        window.setAccueilFieldDisabled = async (key, disabled) => {
+            if (!ACCUEIL_FIELD_KEYS.includes(key)) return;
+            accueilFieldDisabled[key] = !!disabled;
+            applyAccueilFieldHeaders();
+            renderCandidateTable();
+            try {
+                await persistAccueilSettings();
+            } catch (e) {
+                console.error(e);
+                await customAlert('❌ Impossible d’enregistrer ce réglage : ' + e.message);
+            }
+        };
+
+        window.saveAccueilBypassCode = async () => {
+            const input = document.getElementById('accueil-bypass-code');
+            const code = (input && input.value || '').trim();
+            if (!/^\d{4}$/.test(code)) {
+                await customAlert('Le code doit comporter 4 chiffres.');
+                return;
+            }
+            accueilBypassCode = code;
+            try {
+                await persistAccueilSettings();
+                await customAlert('✓ Code d’accueil enregistré.\n\nIl est demandé sur la page d’accueil lorsqu’un renseignement n’est pas rempli.');
+            } catch (e) {
+                console.error(e);
+                await customAlert('❌ Erreur lors de l’enregistrement : ' + e.message);
+            }
+        };
+
         function renderCandidateTable() {
             const tbody = document.getElementById('candidate-table-body');
             tbody.innerHTML = '';
@@ -3931,9 +4060,9 @@
                 row.innerHTML = `
                     <td><input type="text" id="candidate-id-${candidate.id}" name="candidate-id-${candidate.id}" value="${candidate.id}" onchange="updateCandidateId('${candidate.id}', this.value)" style="width: 70px; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px; text-align: center; font-family: monospace;"></td>
                     <td><input type="text" id="candidate-name-${candidate.id}" name="candidate-name-${candidate.id}" value="${(candidate.name || '').replace(/"/g, '&quot;')}" onchange="updateCandidateName('${candidate.id}', this.value)" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;"></td>
-                    <td><input type="email" id="candidate-email-${candidate.id}" name="candidate-email-${candidate.id}" value="${(candidate.email || '').replace(/"/g, '&quot;')}" onchange="updateCandidateEmail('${candidate.id}', this.value)" placeholder="email@exemple.com" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;"></td>
-                    <td><input type="tel" id="candidate-phone-${candidate.id}" name="candidate-phone-${candidate.id}" value="${(candidate.phone || '').replace(/"/g, '&quot;')}" onchange="updateCandidatePhone('${candidate.id}', this.value)" placeholder="06 00 00 00 00" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;"></td>
-                    <td>
+                    <td class="${accueilFieldCellClass('email')}"><input type="email" id="candidate-email-${candidate.id}" name="candidate-email-${candidate.id}" value="${(candidate.email || '').replace(/"/g, '&quot;')}" onchange="updateCandidateEmail('${candidate.id}', this.value)" placeholder="email@exemple.com" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;"></td>
+                    <td class="${accueilFieldCellClass('phone')}"><input type="tel" id="candidate-phone-${candidate.id}" name="candidate-phone-${candidate.id}" value="${formatFrenchPhone(candidate.phone || '').replace(/"/g, '&quot;')}" onchange="updateCandidatePhone('${candidate.id}', this.value)" placeholder="06 12 34 56 78" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;"></td>
+                    <td class="${accueilFieldCellClass('schoolLevel')}">
                         <select onchange="updateCandidateSchoolLevel('${candidate.id}', this.value)" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;">
                             <option value="" ${schoolLevel === '' ? 'selected' : ''}>—</option>
                             <option value="Seconde" ${schoolLevel === 'Seconde' ? 'selected' : ''}>Seconde</option>
@@ -3942,7 +4071,7 @@
                             <option value="Prépa" ${schoolLevel === 'Prépa' ? 'selected' : ''}>Prépa</option>
                         </select>
                     </td>
-                    <td>
+                    <td class="${accueilFieldCellClass('establishment')}">
                         <select onchange="updateCandidateEstablishment('${candidate.id}', this.value)" style="width: 100%; padding: 5px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-color); border-radius: 3px;">
                             <option value="" ${establishment === '' ? 'selected' : ''}>—</option>
                             <option value="Blanche De Castille" ${establishment === 'Blanche De Castille' ? 'selected' : ''}>Blanche De Castille</option>
@@ -3961,9 +4090,11 @@
                     </td>
                 `;
             });
+            applyAccueilFieldHeaders();
         }
 
         loadList();
+        loadAccueilSettings();
 
         // --- GESTION JURY ---
         let JURIES = [];
@@ -7391,6 +7522,9 @@
                     } else if (notesSortColumn === 'score') {
                         valA = a.displayPondere != null ? a.displayPondere : -Infinity;
                         valB = b.displayPondere != null ? b.displayPondere : -Infinity;
+                    } else if (notesSortColumn === 'scoreBase') {
+                        valA = a.scoreBaseDisplay != null ? a.scoreBaseDisplay : -Infinity;
+                        valB = b.scoreBaseDisplay != null ? b.scoreBaseDisplay : -Infinity;
                     } else if (notesSortColumn === 'tour') {
                         const roundA = ROUNDS.find(r => r.id === a.candidate.tour);
                         const roundB = ROUNDS.find(r => r.id === b.candidate.tour);
@@ -7444,7 +7578,7 @@
                 <th style="width: 60px; cursor: pointer;" onclick="sortNotesTable('id')">ID${sortIcon('id')}</th>
                 <th class="col-candidate" style="cursor: pointer;" onclick="sortNotesTable('candidat')">Candidat${sortIcon('candidat')}</th>
                 <th style="width: 110px; cursor: pointer;" onclick="sortNotesTable('score')" title="${scoreTitle}">${scoreLabel}${sortIcon('score')}</th>
-                ${isRepechage ? '' : '<th style="width: 90px; text-align: center;" title="Somme des notes × leur coefficient, pour chaque juré. Sans malus, sans points de classement, sans bonus duel.">Score base</th>'}
+                ${isRepechage ? '' : `<th style="width: 90px; text-align: center; cursor: pointer;" onclick="sortNotesTable('scoreBase')" title="Somme des notes × leur coefficient, pour chaque juré. Sans malus, sans points de classement, sans bonus duel.">Score base${sortIcon('scoreBase')}</th>`}
                 ${isGrandeFinale ? '<th style="width: 120px; text-align: center;">Note auto</th>' : ''}
                 ${critereColHeader}
                 <th style="min-width: 200px; width: 200px; cursor: pointer;" onclick="sortNotesTable('tour')">Dernier Tour${sortIcon('tour')}</th>
@@ -7975,7 +8109,7 @@
                 notesSortAscending = !notesSortAscending;
             } else {
                 notesSortColumn = column;
-                notesSortAscending = true;
+                notesSortAscending = column !== 'score' && column !== 'scoreBase';
             }
             renderNotesTable();
         };

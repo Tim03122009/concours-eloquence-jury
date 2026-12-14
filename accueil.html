@@ -333,15 +333,15 @@
             </div>
 
             <div class="form-grid">
-                <div class="field">
+                <div class="field" data-accueil-field="email">
                     <label for="field-email">Adresse mail <span class="req" aria-hidden="true">*</span></label>
                     <input type="email" id="field-email" placeholder="prenom@email.com" autocomplete="email" required>
                 </div>
-                <div class="field">
+                <div class="field" data-accueil-field="phone">
                     <label for="field-phone">Numéro de téléphone <span class="req" aria-hidden="true">*</span></label>
-                    <input type="tel" id="field-phone" placeholder="06 00 00 00 00" autocomplete="tel" required>
+                    <input type="tel" id="field-phone" placeholder="06 12 34 56 78" autocomplete="tel" required>
                 </div>
-                <div class="field">
+                <div class="field" data-accueil-field="schoolLevel">
                     <label for="field-school-level">Niveau scolaire <span class="req" aria-hidden="true">*</span></label>
                     <select id="field-school-level" required>
                         <option value="">— Choisir —</option>
@@ -351,7 +351,7 @@
                         <option value="Prépa">Prépa</option>
                     </select>
                 </div>
-                <div class="field">
+                <div class="field" data-accueil-field="establishment">
                     <label for="field-establishment">Établissement <span class="req" aria-hidden="true">*</span></label>
                     <select id="field-establishment" required>
                         <option value="">— Choisir —</option>
@@ -386,14 +386,17 @@
 
     <script type="module">
         import { db } from './firebase-init.js';
+        import { isValidEmail, isValidFrenchPhone, formatFrenchPhone } from './field-validation.js';
         import {
             getDoc, getDocs, setDoc, doc, updateDoc, deleteField,
-            query, collection, where
+            query, collection, where, onSnapshot
         } from 'https://www.gstatic.com/firebasejs/10.1.0/firebase-firestore.js';
 
         const LATE_MALUS_POINTS = 5;
         const LATE_MALUS_REASON = 'Retard';
-        const BYPASS_CODE = '2026';
+        const ACCUEIL_FIELDS = ['email', 'phone', 'schoolLevel', 'establishment'];
+        let fieldEnabled = { email: true, phone: true, schoolLevel: true, establishment: true };
+        let BYPASS_CODE = '2026';
 
         let CANDIDATES = [];
         let activeRoundId = null;
@@ -426,6 +429,17 @@
             el.className = 'msg';
         }
 
+        function applyAccueilFields() {
+            ACCUEIL_FIELDS.forEach(key => {
+                const el = document.querySelector(`.form-grid [data-accueil-field="${key}"]`);
+                if (!el) return;
+                const on = fieldEnabled[key] !== false;
+                el.hidden = !on;
+                const input = el.querySelector('input, select');
+                if (input) input.required = on;
+            });
+        }
+
         function getFormValues() {
             return {
                 email: (document.getElementById('field-email').value || '').trim(),
@@ -437,7 +451,11 @@
 
         function isFormComplete() {
             const v = getFormValues();
-            return !!(v.email && v.phone && v.schoolLevel && v.establishment);
+            if (fieldEnabled.email && !v.email) return false;
+            if (fieldEnabled.phone && !v.phone) return false;
+            if (fieldEnabled.schoolLevel && !v.schoolLevel) return false;
+            if (fieldEnabled.establishment && !v.establishment) return false;
+            return true;
         }
 
         function closePinDialog(result) {
@@ -502,7 +520,10 @@
             sorted.forEach(c => {
                 const opt = document.createElement('option');
                 opt.value = c.id;
-                const done = c.email || c.phone || c.schoolLevel || c.establishment ? ' ✓' : '';
+                const done = (fieldEnabled.email && c.email)
+                    || (fieldEnabled.phone && c.phone)
+                    || (fieldEnabled.schoolLevel && c.schoolLevel)
+                    || (fieldEnabled.establishment && c.establishment) ? ' ✓' : '';
                 opt.textContent = `${c.name || 'Sans nom'}${done}`;
                 candidateSelect.appendChild(opt);
             });
@@ -535,7 +556,7 @@
             document.getElementById('selected-punctuality-label').textContent =
                 selectedPunctuality === 'late' ? 'En retard (−5 pts)' : 'À l’heure';
             document.getElementById('field-email').value = candidate.email || '';
-            document.getElementById('field-phone').value = candidate.phone || '';
+            document.getElementById('field-phone').value = formatFrenchPhone(candidate.phone || '');
             document.getElementById('field-school-level').value = candidate.schoolLevel || '';
             document.getElementById('field-establishment').value = candidate.establishment || '';
         }
@@ -650,6 +671,7 @@
                 }
 
                 const scoresSnap = await getDocs(query(collection(db, 'scores'), where('roundId', '==', roundId)));
+                if (scoresSnap.empty) return;
                 const totalBaseByCandidate = {};
                 scoresSnap.forEach(s => {
                     const data = s.data();
@@ -740,15 +762,19 @@
                 return;
             }
 
-            if (!(await ensureCanProceedIncomplete())) return;
-
             const { email, phone, schoolLevel, establishment } = getFormValues();
             const isLate = selectedPunctuality === 'late';
 
-            if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-                showMsg(step2Msg, 'Adresse mail invalide.', true);
+            if (fieldEnabled.email && email && !isValidEmail(email)) {
+                showMsg(step2Msg, 'Adresse mail invalide. Exemple : prenom.nom@ecole.fr', true);
                 return;
             }
+            if (fieldEnabled.phone && phone && !isValidFrenchPhone(phone)) {
+                showMsg(step2Msg, 'Numéro français invalide. Exemple : 06 12 34 56 78 ou +33 6 12 34 56 78.', true);
+                return;
+            }
+
+            if (!(await ensureCanProceedIncomplete())) return;
 
             btnSave.disabled = true;
             btnSave.textContent = 'Enregistrement…';
@@ -757,15 +783,16 @@
                 const idx = CANDIDATES.findIndex(c => String(c.id) === String(selectedCandidateId));
                 if (idx < 0) throw new Error('Candidat introuvable dans la liste');
 
-                CANDIDATES[idx] = {
+                const next = {
                     ...CANDIDATES[idx],
-                    email,
-                    phone,
-                    schoolLevel,
-                    establishment,
                     punctuality: isLate ? 'late' : 'on_time',
                     arrivalCheckedAt: new Date().toISOString()
                 };
+                if (fieldEnabled.email) next.email = email;
+                if (fieldEnabled.phone) next.phone = phone ? formatFrenchPhone(phone) : '';
+                if (fieldEnabled.schoolLevel) next.schoolLevel = schoolLevel;
+                if (fieldEnabled.establishment) next.establishment = establishment;
+                CANDIDATES[idx] = next;
 
                 await setDoc(doc(db, 'candidats', 'liste_actuelle'), { candidates: CANDIDATES });
 
@@ -807,9 +834,29 @@
                 document.querySelector('input[name="punctuality"][value="on_time"]').checked = true;
             }
         });
+        const phoneInput = document.getElementById('field-phone');
+        const showPhoneFormat = () => {
+            const formatted = formatFrenchPhone(phoneInput.value);
+            if (formatted !== phoneInput.value) phoneInput.value = formatted;
+        };
+        phoneInput.addEventListener('blur', showPhoneFormat);
+        phoneInput.addEventListener('change', showPhoneFormat);
+
         btnNext.addEventListener('click', goStep2);
         btnBack.addEventListener('click', handleBack);
         btnSave.addEventListener('click', saveArrival);
+
+        onSnapshot(doc(db, 'config', 'accueilSettings'), (snap) => {
+            if (snap.exists()) {
+                const data = snap.data() || {};
+                const disabled = data.disabled || {};
+                ACCUEIL_FIELDS.forEach(key => { fieldEnabled[key] = !disabled[key]; });
+                const code = String(data.bypassCode || '').trim();
+                if (/^\d{4}$/.test(code)) BYPASS_CODE = code;
+            }
+            applyAccueilFields();
+            if (CANDIDATES.length) renderCandidateOptions();
+        });
 
         await loadActiveRound();
         await loadCandidates();
