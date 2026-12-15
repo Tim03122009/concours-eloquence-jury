@@ -12949,10 +12949,6 @@
             return String(email || '').trim().toLowerCase();
         }
 
-        function isValidEmail(email) {
-            return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-        }
-
         async function copyTextToClipboard(text) {
             try {
                 if (navigator.clipboard && navigator.clipboard.writeText) {
